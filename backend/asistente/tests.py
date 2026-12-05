@@ -375,3 +375,18 @@ class AsistenteRolesYCopilotoTests(TestCase):
             r = c.post("/api/asistente/chat/", {"mensaje": msg, "stream": False}, format="json")
             self.assertEqual(r.status_code, 200, f"variante '{msg}': {r.data}")
             self.assertEqual(r.data.get("origen"), "consulta_sia", f"variante '{msg}' no resolvió en diccionario: {r.data}")
+
+    def test_fecha_biometria_en_hora_local_bolivia(self):
+        from datetime import datetime, timezone as dt_tz
+        from usuarios.models import BiometriaFacial
+        from asistente.consultas_roles import _estado_biometria_usuario
+
+        u = User.objects.get(email="solicitante@emi.edu.bo")
+        reg_utc = datetime(2026, 12, 5, 12, 5, 0, tzinfo=dt_tz.utc)
+        BiometriaFacial.objects.update_or_create(
+            usuario=u,
+            defaults={"habilitado": True, "descriptor": [0.1, 0.2, 0.3], "registrado_en": reg_utc},
+        )
+        txt = _estado_biometria_usuario(u)
+        self.assertIn("05/12/2026 08:05", txt)
+        self.assertNotIn("12:05", txt)

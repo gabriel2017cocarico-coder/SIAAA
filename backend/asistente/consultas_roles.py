@@ -60,10 +60,18 @@ def _payload(texto: str, tickets=None, solicitudes=None) -> dict | str:
     return res
 
 
+def _fmt_dt(dt, fmt: str = "%d/%m/%Y %H:%M") -> str:
+    if not dt:
+        return ""
+    if timezone.is_aware(dt):
+        dt = timezone.localtime(dt)
+    return dt.strftime(fmt)
+
+
 def _estado_biometria_usuario(usuario) -> str:
     bio = BiometriaFacial.objects.filter(usuario=usuario).first()
     if bio and bio.habilitado and bio.descriptor:
-        fecha = bio.registrado_en.strftime("%d/%m/%Y %H:%M") if bio.registrado_en else "fecha registrada"
+        fecha = _fmt_dt(bio.registrado_en) if bio.registrado_en else "fecha registrada"
         return (
             "🔐 **Tu reconocimiento facial (2FA) está ACTIVO.**\n\n"
             f"• **Registrado el:** {fecha}\n"
@@ -83,9 +91,9 @@ def _resumen_delegaciones_usuario(usuario) -> str:
         return "📋 No tienes delegaciones de aprobación activas (ni otorgadas ni recibidas) en este momento."
     lineas = ["📋 **Delegaciones de aprobación vigentes:**"]
     for d in otorgadas[:5]:
-        lineas.append(f"• Otorgada a **{_nombre_usuario(d.delegado)}** (`{d.rol.codigo}`) hasta {d.vigencia_hasta.strftime('%d/%m/%Y')}")
+        lineas.append(f"• Otorgada a **{_nombre_usuario(d.delegado)}** (`{d.rol.codigo}`) hasta {_fmt_dt(d.vigencia_hasta, '%d/%m/%Y')}")
     for d in recibidas[:5]:
-        lineas.append(f"• Recibida de **{_nombre_usuario(d.delegante)}** (`{d.rol.codigo}`) hasta {d.vigencia_hasta.strftime('%d/%m/%Y')}")
+        lineas.append(f"• Recibida de **{_nombre_usuario(d.delegante)}** (`{d.rol.codigo}`) hasta {_fmt_dt(d.vigencia_hasta, '%d/%m/%Y')}")
     return "\n".join(lineas)
 
 
@@ -114,7 +122,7 @@ def _responder_superuser(usuario, texto_norm: str, ahora):
         qs = Usuario.objects.filter(locked_until__gt=ahora).order_by("-locked_until")
         if not qs.exists():
             return "✅ **Seguridad:** No hay cuentas bloqueadas temporalmente en este momento."
-        items = "\n".join(f"• `{u.email}` — bloqueado hasta {u.locked_until.strftime('%d/%m/%Y %H:%M')}" for u in qs[:8])
+        items = "\n".join(f"• `{u.email}` — bloqueado hasta {_fmt_dt(u.locked_until)}" for u in qs[:8])
         return f"🔒 **Cuentas bloqueadas ({qs.count()}):**\n\n{items}"
 
     if clave == "cambio_password":
@@ -186,7 +194,7 @@ def _responder_superuser(usuario, texto_norm: str, ahora):
             return "📋 No existen delegaciones de aprobación vigentes en el sistema."
         lineas = [f"📋 **Delegaciones vigentes ({act.count()}):**"]
         for d in act[:6]:
-            lineas.append(f"• **{_nombre_usuario(d.delegante)}** → **{_nombre_usuario(d.delegado)}** (`{d.rol.codigo}`) hasta {d.vigencia_hasta.strftime('%d/%m/%Y')}")
+            lineas.append(f"• **{_nombre_usuario(d.delegante)}** → **{_nombre_usuario(d.delegado)}** (`{d.rol.codigo}`) hasta {_fmt_dt(d.vigencia_hasta, '%d/%m/%Y')}")
         return "\n".join(lineas)
 
     if clave == "biometria":
