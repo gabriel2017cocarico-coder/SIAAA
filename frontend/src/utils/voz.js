@@ -115,6 +115,11 @@ export function detectarComando(texto) {
   const nav = t.match(/^(?:llevame|ve|vamos|ir|anda|navega|abre|abrir|muestrame|entra|entrar|quiero ir|cambia)(?: a| al| a la| a las| a los| a mis| hacia)?\s+(.+)$/)
   if (nav) {
     const texto = nav[1].replace(/^(el|la|los|las|mi|mis|mis|seccion de|seccion|pantalla de|opcion de|opcion)\s+/, '').trim()
+    // Si la frase pide una consulta o calificación específica ("más urgente", "más reciente", "pendiente", etc.),
+    // no es una simple navegación a menú y debe resolverla el motor de consultas / IA.
+    if (/\b(urgente|mas urgente|critico|mas critico|reciente|ultimo|pendiente|finalizado|cerrado|detalle|estado)\b/i.test(texto)) {
+      return null
+    }
     const destino = DESTINOS.find(d => d.re.test(texto))
     return { tipo: 'navegar', destino: destino ? destino.clave : null, texto }
   }
@@ -194,6 +199,22 @@ export function limpiarParaVoz(texto = '') {
     .replace(/\s{2,}/g, ' ')
     .replace(/^[\s.,;:]+/, '')
     .trim()
+}
+
+/** Acepta confirmaciones naturales breves sin confundirlas con una corrección o rechazo.
+ *  Usado por el flujo de creación de solicitudes conversacional (Víctor Lazo). */
+export function esConfirmacionCreacion(texto = '') {
+  const normal = normalizar(texto)
+    .replace(/[¿?¡!.,;:]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const palabras = normal.split(' ').filter(Boolean)
+  const cortesia = new Set(['por', 'favor', 'porfa', 'gracias', 'entonces', 'nomas'])
+  const esencial = palabras.filter(p => !cortesia.has(p)).join(' ')
+  if (/\b(?:pero|aunque|cambia|cambiar|editar|edita|modificar|modifica|cancelar|cancela|no)\b/.test(esencial)) {
+    return false
+  }
+  return /^(?:si|claro|dale|ok|okay|okey|listo|correcto|confirmo|confirmar|confirmado|aprobado|apruebo|adelante|procede|hazlo|hagale|de acuerdo|de una|esta bien|registralo|registrala|registrar|si registralo|si registrala|si hazlo|claro hazlo|claro registralo|claro registrala|dale registralo|dale registrala)$/.test(esencial)
 }
 
 /** Divide en frases de máx. `max` caracteres (Chrome corta utterances largas ~15 s). */

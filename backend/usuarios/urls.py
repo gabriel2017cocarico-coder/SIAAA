@@ -22,6 +22,11 @@ from .views import (
     usuarios_por_rol,
     buscar_usuario_por_email,
     cambiar_password_obligatorio,
+    face_status_view,
+    face_register_view,
+    face_disable_view,
+    face_verify_view,
+    face_login_view,
 )
 
 
@@ -186,6 +191,16 @@ urlpatterns = [
         cambiar_password_obligatorio,
         name="cambiar-password-obligatorio"
     ),
+
+    # ------------------------------------------------------
+    # RECONOCIMIENTO FACIAL (2FA / LOGIN FACIAL)
+    # ------------------------------------------------------
+
+    path("face-status/", face_status_view, name="face-status"),
+    path("face-register/", face_register_view, name="face-register"),
+    path("face-disable/", face_disable_view, name="face-disable"),
+    path("face-verify/", face_verify_view, name="face-verify"),
+    path("face-login/", face_login_view, name="face-login"),
 
 
     # ------------------------------------------------------

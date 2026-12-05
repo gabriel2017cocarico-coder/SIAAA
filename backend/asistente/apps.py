@@ -8,8 +8,5 @@ class AsistenteConfig(AppConfig):
     verbose_name = "Asistente IA"
 
     def ready(self):
-        # Carga el modelo de IA en segundo plano al arrancar el servidor
-        # (no se ejecuta en migraciones ni en pruebas).
         from .servicios import precalentar_en_segundo_plano
-
         precalentar_en_segundo_plano()

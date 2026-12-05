@@ -24,4 +24,4 @@ urlpatterns = [
         VozTatiView.as_view(),
         name="asistente-voz",
     ),
-]
+]

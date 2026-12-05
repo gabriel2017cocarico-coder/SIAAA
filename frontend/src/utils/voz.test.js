@@ -47,6 +47,8 @@ test('reconoce órdenes locales', () => {
 
 test('las preguntas normales no son órdenes locales', () => {
   assert.equal(detectarComando('¿Cuántos tickets tengo en proceso?'), null)
+  assert.equal(detectarComando('cuantos tickets tengo finalizados'), null)
+  assert.equal(detectarComando('llevame a mi ticket mas urgente'), null)
   assert.equal(detectarComando('para qué sirve la caja chica'), null)
 })
 
