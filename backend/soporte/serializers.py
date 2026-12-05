@@ -286,6 +286,7 @@ class TicketSerializer(
             "sla_horas",
 
             "sla_fecha_limite",
+            "fecha_limite",
 
             "sla_cumplido",
 
@@ -443,6 +444,7 @@ class TicketSerializer(
             "actualizado_en",
 
             "cerrado_en",
+            "fecha_cierre",
         ]
 
 
@@ -482,6 +484,7 @@ class TicketSerializer(
             "sla_horas",
 
             "sla_fecha_limite",
+            "fecha_limite",
 
             "sla_cumplido",
 
@@ -575,6 +578,7 @@ class TicketSerializer(
             "rework_count",
 
             "cerrado_en",
+            "fecha_cierre",
 
             "creado_en",
 
@@ -1228,6 +1232,21 @@ class TicketSerializer(
         # CREAR
         # ==========================================================
 
+        # R03: Prioridad alta automática para RED o SERVIDORES
+        prioridad_val = validated_data.pop("prioridad", None)
+        _cat_obj = validated_data.get("categoria")
+        if _cat_obj and hasattr(_cat_obj, "codigo") and _cat_obj.codigo in ("RED", "SERVIDORES"):
+            prioridad_val = "ALTA"
+
+        # R04 - Calculo automatico de SLA al crear ticket (Alta 4h, Media 24h, Baja 72h)
+        sla_horas = None
+        sla_fecha_limite = None
+        if prioridad_val:
+            from datetime import timedelta
+            sla_horas = {"CRITICA": 4, "ALTA": 4, "MEDIA": 24, "BAJA": 72}.get(prioridad_val)
+            if sla_horas:
+                sla_fecha_limite = timezone.now() + timedelta(hours=sla_horas)
+
         ticket = (
             Ticket.objects.create(
 
@@ -1237,21 +1256,13 @@ class TicketSerializer(
 
                 estado=estado_nuevo,
 
-                # ==========================================
-                # EL SOLICITANTE NO DEFINE:
-                #
-                # - prioridad
-                # - SLA
-                # - responsable
-                # - estado
-                #
-                # ==========================================
+                prioridad=prioridad_val,
 
-                prioridad=None,
+                sla_horas=sla_horas,
 
-                sla_horas=None,
+                sla_fecha_limite=sla_fecha_limite,
 
-                sla_fecha_limite=None,
+                fecha_limite=sla_fecha_limite,
 
                 sla_cumplido=None,
 

@@ -14,7 +14,7 @@
         </div>
 
         <div class="brand-text">
-          <h2>SIA EMI</h2>
+          <h2>SIA</h2>
 
           <span>
             Sistema Integrado de Atención
@@ -282,9 +282,9 @@ function confirmarCierreSesion() {
 
   background:
     rgba(
-      200,
-      200,
-      200,
+      255,
+      255,
+      255,
       .18
     );
 }

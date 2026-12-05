@@ -1,3 +1,5 @@
+from django.db.models import Sum
+import os
 from usuarios.documentos import documentar, documentos_expediente, pdf_documento
 from rest_framework import (
     status,
@@ -53,6 +55,102 @@ def es_admin(usuario):
         "ADMIN"
         in obtener_roles(usuario)
     )
+
+
+def es_jefe_administrativo_usuario(usuario):
+    if not usuario or not usuario.is_authenticated:
+        return False
+    if usuario.is_superuser:
+        return True
+    if usuario.groups.filter(name__iexact="Jefe administrativo").exists():
+        return True
+    roles = obtener_roles(usuario)
+    if any(r in ("JEFE_ADMINISTRATIVO", "JEFE_DAF", "ADMIN", "JEFE_UTIC") for r in roles):
+        return True
+    return False
+
+
+
+
+# ==========================================================
+# REGLA 09: FONDO MENSUAL Y SALDO DISPONIBLE
+# ==========================================================
+def obtener_saldo_caja_chica():
+    fondo_mensual = Decimal(str(os.environ.get("SIA_FONDO_MENSUAL", "5000")))
+    ahora = timezone.localtime()
+    estados_aprobados = [
+        "APROBADO",
+        "APROBADO_PARA_DESEMBOLSO",
+        "DESEMBOLSADO",
+        "CON_COMPROBANTE",
+        "RENDIDO",
+        "CERRADO",
+        "FINALIZADO",
+        "EVALUADO_PENDIENTE_CERTIFICACION",
+        "VERIFICADO_PENDIENTE_AUTORIZACION",
+    ]
+    compras_mes = SolicitudCompra.objects.filter(
+        activo=True,
+        creado_en__year=ahora.year,
+        creado_en__month=ahora.month,
+        estado__in=estados_aprobados
+    )
+    total_gastado = compras_mes.aggregate(total=Sum("monto_estimado"))["total"] or Decimal("0.00")
+    saldo_restante = max(Decimal("0.00"), fondo_mensual - total_gastado)
+    return {
+        "fondo_mensual": fondo_mensual,
+        "total_gastado": total_gastado,
+        "saldo_restante": saldo_restante,
+        "mes": ahora.month,
+        "anio": ahora.year,
+    }
+
+
+def validar_saldo_disponible(monto_nuevo, excluir_solicitud_id=None):
+    info = obtener_saldo_caja_chica()
+    fondo = info["fondo_mensual"]
+    ahora = timezone.localtime()
+    estados_aprobados = [
+        "APROBADO",
+        "APROBADO_PARA_DESEMBOLSO",
+        "DESEMBOLSADO",
+        "CON_COMPROBANTE",
+        "RENDIDO",
+        "CERRADO",
+        "FINALIZADO",
+        "EVALUADO_PENDIENTE_CERTIFICACION",
+        "VERIFICADO_PENDIENTE_AUTORIZACION",
+    ]
+    qs = SolicitudCompra.objects.filter(
+        activo=True,
+        creado_en__year=ahora.year,
+        creado_en__month=ahora.month,
+        estado__in=estados_aprobados
+    )
+    if excluir_solicitud_id:
+        qs = qs.exclude(id=excluir_solicitud_id)
+
+    gastado = qs.aggregate(total=Sum("monto_estimado"))["total"] or Decimal("0.00")
+    saldo_disponible = fondo - gastado
+
+    if monto_nuevo > saldo_disponible:
+        return False, f"La compra de Bs. {monto_nuevo} excede el fondo mensual disponible de Caja Chica (Bs. {fondo}). Saldo disponible restante: Bs. {max(Decimal('0.00'), saldo_disponible)}."
+    return True, ""
+
+def validar_regla_08_aprobacion(solicitud, usuario):
+    """
+    R08: Compras mayores a Bs 300 solo las aprueba un usuario del grupo
+    Jefe administrativo, y nadie aprueba su propia compra.
+    """
+    if solicitud.solicitante and usuario and solicitud.solicitante.id == usuario.id:
+        return False, "No puede aprobar su propia solicitud de compra.", status.HTTP_403_FORBIDDEN
+
+    monto = solicitud.monto_estimado or Decimal("0")
+    if monto > Decimal("300"):
+        if not es_jefe_administrativo_usuario(usuario):
+            return False, "Las compras mayores a Bs 300 solo pueden ser aprobadas por un usuario del grupo Jefe administrativo.", status.HTTP_403_FORBIDDEN
+
+    return True, "", status.HTTP_200_OK
 
 
 def tiene_permiso(usuario, codigo_permiso):
@@ -275,7 +373,7 @@ class SolicitudCompraViewSet(
 
 
         if self.action == 'list' and self.request.query_params.get('tesoreria') == '1' and tiene_permiso(usuario, 'REGISTRAR_DESEMBOLSO'):
-            from django.db.models import OuterRef, Subquery
+            from django.db.models import OuterRef, Subquery, Sum
             from django.db.models.functions import Coalesce
             from usuarios.models import DocumentoProceso
             from .models import ReciboTesoreria
@@ -297,7 +395,7 @@ class SolicitudCompraViewSet(
         # recibe directamente la solicitud de compra (no existe una
         # jefatura que se la asigne previamente), así que ve la misma
         # bandeja que el resto de los actores del proceso.
-        if tiene_permiso(usuario, "VER_COMPRAS"):
+        if tiene_permiso(usuario, "VER_COMPRAS") or es_jefe_administrativo_usuario(usuario) or self.action in ('aprobar', 'evaluar_daf', 'visto_bueno_director'):
             return queryset
 
 
@@ -594,6 +692,36 @@ class SolicitudCompraViewSet(
         faltantes = documentos_faltantes(solicitud)
         if faltantes:
             return Response({"detalle": "Complete el expediente antes de aprobar: " + ", ".join(faltantes) + "."}, status=400)
+
+        # ==========================================================
+        # REGLA 08: Aprobación por Jefe administrativo y no auto-aprobación
+        # ==========================================================
+        ok_r08, err_r08, status_r08 = validar_regla_08_aprobacion(solicitud, request.user)
+        if not ok_r08:
+            return Response({"detalle": err_r08}, status=status_r08)
+
+        # R09: Validar fondo mensual disponible
+        monto_aprobacion = solicitud.monto_estimado or Decimal("0")
+        ok_r09, err_r09 = validar_saldo_disponible(monto_aprobacion, excluir_solicitud_id=solicitud.id)
+        if not ok_r09:
+            return Response({"detalle": err_r09}, status=status.HTTP_400_BAD_REQUEST)
+
+        # ==========================================================
+        # REGLA 02: Tres cotizaciones para compras mayores a Bs 500
+        # ==========================================================
+        if solicitud.monto_estimado and solicitud.monto_estimado > Decimal('500'):
+            cotizaciones = solicitud.cotizaciones.all()
+            if cotizaciones.count() < 3:
+                return Response(
+                    {'detalle': 'Toda compra mayor a Bs. 500 debe adjuntar tres cotizaciones de proveedores distintos antes de poder enviarse a aprobación.'},
+                    status=400,
+                )
+            proveedores = {c.proveedor.strip().lower() for c in cotizaciones}
+            if len(proveedores) < 3:
+                return Response(
+                    {'detalle': 'Las cotizaciones deben ser de al menos tres proveedores distintos.'},
+                    status=400,
+                )
         return self._transicion(request, solicitud, "EVALUAR_EXPEDIENTE", ["CREADO_PENDIENTE_DAF"], "EVALUADO_PENDIENTE_CERTIFICACION", "EVALUAR_PRESUPUESTO", "La solicitud califica presupuestariamente.")
 
     @action(detail=True, methods=["post"], url_path="certificar-daf")
@@ -623,9 +751,80 @@ class SolicitudCompraViewSet(
 
     @action(detail=True, methods=["post"], url_path="visto-bueno-director")
     def visto_bueno_director(self, request, pk=None):
-        # Igual que certificar-daf: al dar el visto bueno, el expediente
-        # queda automáticamente disponible para Tesorería (desembolso).
-        return self._transicion(request, self.get_object(), "DAR_VISTO_BUENO", ["VERIFICADO_PENDIENTE_AUTORIZACION"], "APROBADO_PARA_DESEMBOLSO", "VISTO_BUENO_DIRECTOR", "Director autorizó; expediente derivado automáticamente a Tesorería para desembolso.")
+        solicitud = self.get_object()
+        ok_r08, err_r08, status_r08 = validar_regla_08_aprobacion(solicitud, request.user)
+        if not ok_r08:
+            return Response({"detalle": err_r08}, status=status_r08)
+
+        # R09: Validar fondo mensual disponible
+        monto_aprobacion = solicitud.monto_estimado or Decimal("0")
+        ok_r09, err_r09 = validar_saldo_disponible(monto_aprobacion, excluir_solicitud_id=solicitud.id)
+        if not ok_r09:
+            return Response({"detalle": err_r09}, status=status.HTTP_400_BAD_REQUEST)
+        return self._transicion(request, solicitud, "DAR_VISTO_BUENO", ["VERIFICADO_PENDIENTE_AUTORIZACION"], "APROBADO_PARA_DESEMBOLSO", "VISTO_BUENO_DIRECTOR", "Director autorizó; expediente derivado automáticamente a Tesorería para desembolso.")
+
+    # ==========================================================
+    # REGLA 08: Acción explícita de aprobación
+    # ==========================================================
+    @action(detail=True, methods=["post"], url_path="aprobar")
+    def aprobar(self, request, pk=None):
+        solicitud = self.get_object()
+        ok_r08, err_r08, status_r08 = validar_regla_08_aprobacion(solicitud, request.user)
+        if not ok_r08:
+            return Response({"detalle": err_r08}, status=status_r08)
+
+        # R09: Validar fondo mensual disponible
+        monto_aprobacion = solicitud.monto_estimado or Decimal("0")
+        ok_r09, err_r09 = validar_saldo_disponible(monto_aprobacion, excluir_solicitud_id=solicitud.id)
+        if not ok_r09:
+            return Response({"detalle": err_r09}, status=status.HTTP_400_BAD_REQUEST)
+
+        if solicitud.monto_estimado and solicitud.monto_estimado > Decimal('500'):
+            cotizaciones = solicitud.cotizaciones.all()
+            if cotizaciones.count() < 3:
+                return Response(
+                    {'detalle': 'Toda compra mayor a Bs. 500 debe adjuntar tres cotizaciones de proveedores distintos antes de poder enviarse a aprobación.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            proveedores = {c.proveedor.strip().lower() for c in cotizaciones}
+            if len(proveedores) < 3:
+                return Response(
+                    {'detalle': 'Las cotizaciones deben ser de al menos tres proveedores distintos.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        if solicitud.estado == "CREADO_PENDIENTE_DAF":
+            solicitud.estado = "EVALUADO_PENDIENTE_CERTIFICACION"
+        elif solicitud.estado == "VERIFICADO_PENDIENTE_AUTORIZACION":
+            solicitud.estado = "APROBADO_PARA_DESEMBOLSO"
+        else:
+            solicitud.estado = "APROBADO"
+        solicitud.save()
+        registrar_bitacora(request=request, accion="APROBAR_COMPRA", modulo="Compras", detalle=f"{solicitud.codigo}: Aprobada por {request.user.email}", nivel="INFO")
+        return Response({
+            "ok": True,
+            "mensaje": f"Solicitud {solicitud.codigo} aprobada exitosamente por {request.user.nombre_completo or request.user.email}.",
+            "estado": solicitud.estado
+        }, status=status.HTTP_200_OK)
+
+
+    # ==========================================================
+    # REGLA 09: ENDPOINTS DE CONSULTA DE SALDO DE CAJA CHICA
+    # ==========================================================
+    @action(detail=False, methods=["get"], url_path="saldo-mensual")
+    def saldo_mensual(self, request):
+        saldo_info = obtener_saldo_caja_chica()
+        return Response({
+            "fondo_mensual": float(saldo_info["fondo_mensual"]),
+            "total_gastado": float(saldo_info["total_gastado"]),
+            "saldo_restante": float(saldo_info["saldo_restante"]),
+            "mes": saldo_info["mes"],
+            "anio": saldo_info["anio"]
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=["get"], url_path="saldo")
+    def saldo(self, request):
+        return self.saldo_mensual(request)
 
     @action(detail=True, methods=["post"], url_path="rechazar")
     def rechazar(self, request, pk=None):

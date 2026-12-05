@@ -1,3 +1,5 @@
+from django.db import transaction
+import os
 from usuarios.documentos import documentar, documentos_expediente, pdf_documento, validar_firma
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
@@ -135,11 +137,12 @@ def _categoria_por_defecto():
 #
 # ==========================================================
 
+# R04 - SLA segun prioridad: Alta 4h, Media 24h, Baja 72h
 SLA_POR_PRIORIDAD = {
     "CRITICA": 4,
-    "ALTA": 8,
+    "ALTA": 4,
     "MEDIA": 24,
-    "BAJA": 48,
+    "BAJA": 72,
 }
 
 
@@ -432,6 +435,54 @@ class EstadoTicketViewSet(
 # TICKETS DE SOPORTE
 # ==========================================================
 
+
+# ==========================================================
+# R05: FLUJO DE ESTADOS CONTROLADO
+# ==========================================================
+
+TRANSICIONES_PERMITIDAS_R05 = {
+    "ABIERTO": ["EN_PROCESO"],
+    "EN_PROCESO": ["RESUELTO"],
+    "RESUELTO": ["CERRADO", "EN_PROCESO"],
+    "CERRADO": [],
+}
+
+def normalizar_codigo_estado(codigo):
+    c = str(codigo or "").strip().upper()
+    if c in ("NUEVO", "BORRADOR", "ABIERTO"):
+        return "ABIERTO"
+    if c in ("ASIGNADO", "EN_ANALISIS", "EN_EJECUCION", "EN_DIAGNOSTICO", "EN_PROCESO"):
+        return "EN_PROCESO"
+    if c in ("EN_VERIFICACION", "PENDIENTE_CONFORMIDAD", "RESUELTO"):
+        return "RESUELTO"
+    if c in ("CERRADO", "FINALIZADO"):
+        return "CERRADO"
+    return c
+
+def validar_transicion_estado_r05(ticket, estado_destino_obj_o_codigo, solucion_texto=""):
+    if hasattr(estado_destino_obj_o_codigo, "codigo"):
+        dest_raw = estado_destino_obj_o_codigo.codigo
+    else:
+        dest_raw = str(estado_destino_obj_o_codigo)
+
+    origen = normalizar_codigo_estado(ticket.estado.codigo)
+    destino = normalizar_codigo_estado(dest_raw)
+
+    if origen == destino:
+        return True, "", destino
+
+    permitidos = TRANSICIONES_PERMITIDAS_R05.get(origen, [])
+    if destino not in permitidos:
+        return False, f"Transición no permitida: no se puede pasar de {ticket.estado.nombre} a {dest_raw}.", destino
+
+    if destino == "RESUELTO":
+        sol = str(solucion_texto or getattr(ticket, "solucion", "") or "").strip()
+        if not sol:
+            return False, "Para pasar a Resuelto es obligatorio un comentario de solución.", destino
+
+    return True, "", destino
+
+
 class TicketViewSet(
     viewsets.ModelViewSet
 ):
@@ -605,6 +656,16 @@ class TicketViewSet(
             extra["categoria"] = categoria_defecto
 
 
+        # ==========================================================
+        # R03 - PRIORIDAD ALTA AUTOMATICA POR CATEGORIA
+        # Si la categoria del ticket es RED o SERVIDORES,
+        # la prioridad se fuerza a ALTA sin importar el payload.
+        # ==========================================================
+        _cat_obj = extra.get("categoria") or serializer.validated_data.get("categoria")
+        if _cat_obj and hasattr(_cat_obj, "codigo") and _cat_obj.codigo in ("RED", "SERVIDORES"):
+            extra["prioridad"] = "ALTA"
+
+
         ticket = serializer.save(**extra)
 
 
@@ -717,6 +778,144 @@ class TicketViewSet(
 
 
         return respuesta
+
+
+
+
+    # ======================================================
+    # R05: CAMBIAR ESTADO CONTROLADO
+    # ======================================================
+    @action(detail=True, methods=["post"], url_path="cambiar-estado")
+    def cambiar_estado(self, request, pk=None):
+        ticket = self.get_object()
+        estado_dest = request.data.get("estado")
+        if not estado_dest:
+            return Response({"detalle": "Debe indicar el estado destino."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if str(estado_dest).isdigit():
+            obj_estado = EstadoTicket.objects.filter(id=int(estado_dest)).first()
+        else:
+            obj_estado = EstadoTicket.objects.filter(codigo__iexact=str(estado_dest)).first()
+
+        if not obj_estado:
+            return Response({"detalle": f"Estado '{estado_dest}' no encontrado."}, status=status.HTTP_400_BAD_REQUEST)
+
+        solucion = request.data.get("solucion", "")
+        valido, err, dest_norm = validar_transicion_estado_r05(ticket, obj_estado, solucion)
+        if not valido:
+            return Response({"detalle": err}, status=status.HTTP_400_BAD_REQUEST)
+
+        if solucion:
+            ticket.solucion = solucion
+        ticket.estado = obj_estado
+        if dest_norm == "CERRADO":
+            if not ticket.cerrado_en:
+                ticket.cerrado_en = timezone.now()
+            ticket.fecha_cierre = ticket.cerrado_en
+        ticket.save()
+
+        return Response({
+            "ok": True,
+            "mensaje": f"Estado cambiado exitosamente a {obj_estado.nombre}.",
+            "estado": obj_estado.codigo,
+            "estado_nombre": obj_estado.nombre,
+            "solucion": ticket.solucion,
+        }, status=status.HTTP_200_OK)
+
+
+    # ======================================================
+    # R06: REAPERTURA DE TICKET DENTRO DE 7 DÍAS
+    # ======================================================
+    @action(detail=True, methods=["post"], url_path="reabrir")
+    def reabrir(self, request, pk=None):
+        ticket = self.get_object()
+        cod = normalizar_codigo_estado(ticket.estado.codigo)
+        if cod != "CERRADO":
+            return Response({
+                "detalle": "Solo se pueden reabrir tickets que se encuentren en estado Cerrado."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        if not (request.user.is_staff or request.user.is_superuser or ticket.solicitante_id == request.user.id or es_admin(request.user)):
+            return Response({
+                "detalle": "Solo el solicitante original puede reabrir el ticket."
+            }, status=status.HTTP_403_FORBIDDEN)
+
+        from datetime import timedelta
+        dias_max = int(os.environ.get("SIA_DIAS_REAPERTURA", 7))
+        cierre = ticket.fecha_cierre or ticket.cerrado_en
+        if cierre and timezone.now() > cierre + timedelta(days=dias_max):
+            return Response({
+                "detalle": f"No es posible reabrir el ticket. Ha superado el plazo máximo de {dias_max} días desde su cierre."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        est_proceso = EstadoTicket.objects.filter(codigo="EN_PROCESO").first() or EstadoTicket.objects.filter(codigo="ASIGNADO").first()
+        ticket.estado = est_proceso
+        ticket.fecha_cierre = None
+        ticket.cerrado_en = None
+        ticket.rework_count = (ticket.rework_count or 0) + 1
+        ticket.save()
+
+        registrar_bitacora(
+            request=request,
+            accion="REABRIR_TICKET",
+            modulo="Soporte Técnico",
+            detalle=f"Se reabrió el ticket {ticket.codigo} volviendo al estado En proceso.",
+            nivel="INFO"
+        )
+
+        return Response({
+            "ok": True,
+            "mensaje": f"Ticket {ticket.codigo} reabierto exitosamente.",
+            "estado": ticket.estado.codigo,
+            "estado_nombre": ticket.estado.nombre,
+            "rework_count": ticket.rework_count,
+        }, status=status.HTTP_200_OK)
+
+
+    # ======================================================
+    # R07: ASIGNAR TÉCNICO DIRECTO CON SELECT_FOR_UPDATE
+    # ======================================================
+    @action(detail=True, methods=["post"], url_path="asignar-tecnico")
+    def asignar_tecnico(self, request, pk=None):
+        ticket = self.get_object()
+        tecnico_id = request.data.get("tecnico_id")
+        if not tecnico_id:
+            return Response({"detalle": "Debe especificar tecnico_id."}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            try:
+                tecnico = Usuario.objects.select_for_update().get(pk=tecnico_id, is_active=True)
+            except Usuario.DoesNotExist:
+                return Response({"detalle": "El técnico no existe o está inactivo."}, status=status.HTTP_400_BAD_REQUEST)
+
+            max_tickets = int(os.environ.get("SIA_MAX_TICKETS_TECNICO", 1))
+            codigos_activos = [
+                "ABIERTO", "NUEVO", "BORRADOR",
+                "EN_PROCESO", "ASIGNADO", "EN_ANALISIS", "EN_EJECUCION", "EN_DIAGNOSTICO"
+            ]
+            activos_count = Ticket.objects.filter(
+                tecnico_asignado=tecnico,
+                estado__codigo__in=codigos_activos
+            ).exclude(id=ticket.id).count()
+
+            if activos_count >= max_tickets:
+                return Response(
+                    {"detalle": f"El técnico {tecnico.nombre_completo or tecnico.email} ya tiene el límite máximo de {max_tickets} tickets activos asignados."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            ticket.tecnico_asignado = tecnico
+            ticket.save(update_fields=["tecnico_asignado"])
+
+        return Response({
+            "ok": True,
+            "mensaje": f"Ticket {ticket.codigo} asignado exitosamente al técnico {tecnico.nombre_completo}.",
+            "tecnico_id": tecnico.id,
+            "tecnico_nombre": tecnico.nombre_completo,
+            "tickets_activos": activos_count + 1
+        }, status=status.HTTP_200_OK)
+
+
 
 
     # ======================================================
@@ -1177,6 +1376,7 @@ class TicketViewSet(
         methods=["post"],
         url_path="designar-revision"
     )
+    @transaction.atomic
     def designar_revision(
         self,
         request,
@@ -1247,14 +1447,11 @@ class TicketViewSet(
 
 
         try:
-
-            tecnico = Usuario.objects.get(
+            tecnico = Usuario.objects.select_for_update().get(
                 pk=tecnico_id,
                 is_active=True
             )
-
         except Usuario.DoesNotExist:
-
             return Response(
                 {
                     "tecnico_id": (
@@ -1262,8 +1459,26 @@ class TicketViewSet(
                         "no existe o está inactivo."
                     )
                 },
-                status=
-                    status.HTTP_400_BAD_REQUEST
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # R07: Validar límite máximo de 5 tickets activos por técnico
+        max_tickets = int(os.environ.get("SIA_MAX_TICKETS_TECNICO", 1))
+        codigos_activos = [
+            "ABIERTO", "NUEVO", "BORRADOR",
+            "EN_PROCESO", "ASIGNADO", "EN_ANALISIS", "EN_EJECUCION", "EN_DIAGNOSTICO"
+        ]
+        activos_count = Ticket.objects.filter(
+            tecnico_asignado=tecnico,
+            estado__codigo__in=codigos_activos
+        ).exclude(id=ticket.id).count()
+
+        if activos_count >= max_tickets:
+            return Response(
+                {
+                    "detalle": f"El técnico {tecnico.nombre_completo or tecnico.email} ya tiene el límite máximo de {max_tickets} tickets activos asignados."
+                },
+                status=status.HTTP_400_BAD_REQUEST
             )
 
 
@@ -1659,6 +1874,17 @@ class TicketViewSet(
             ticket.costo_estimado = Decimal(str(costo)) if costo not in (None, "") else None
         except (ValueError, TypeError, InvalidOperation):
             return Response({"detalle": "Cantidad o costo estimado inválido."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # R01: Límite de Caja Chica (SIA_LIMITE_CAJA_CHICA)
+        limite_caja_chica = Decimal(os.environ.get("SIA_LIMITE_CAJA_CHICA", "100"))
+        if ticket.costo_estimado is not None and ticket.costo_estimado > limite_caja_chica:
+            return Response(
+                {
+                    "costo_estimado": f"El monto estimado ({ticket.costo_estimado} Bs.) no puede ser mayor a {limite_caja_chica} Bs. Excede el límite de Caja Chica. Debe canalizarse mediante el proceso formal de adquisiciones mayores.",
+                    "detalle": f"El monto estimado ({ticket.costo_estimado} Bs.) no puede ser mayor a {limite_caja_chica} Bs. Excede el límite de Caja Chica. Debe canalizarse mediante el proceso formal de adquisiciones mayores."
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
         if request.FILES.get("informe_compra"):
             ticket.informe_compra = request.FILES["informe_compra"]
         cotizacion = request.FILES.get("cotizacion_archivo")
@@ -1795,6 +2021,23 @@ class TicketViewSet(
 
             return Response(
                 {"costo_estimado": "Monto estimado inválido."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # R01: Límite de Caja Chica (SIA_LIMITE_CAJA_CHICA)
+        limite_caja_chica = Decimal(os.environ.get("SIA_LIMITE_CAJA_CHICA", "100"))
+        if costo_estimado is not None and costo_estimado > limite_caja_chica:
+            return Response(
+                {
+                    "costo_estimado": (
+                        f"El monto estimado ({costo_estimado} Bs.) no puede ser mayor a {limite_caja_chica} Bs. Excede el límite de Caja Chica. "
+                        "Debe canalizarse mediante el proceso formal de adquisiciones mayores."
+                    ),
+                    "detalle": (
+                        f"El monto estimado ({costo_estimado} Bs.) no puede ser mayor a {limite_caja_chica} Bs. Excede el límite de Caja Chica. "
+                        "Debe canalizarse mediante el proceso formal de adquisiciones mayores."
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -2062,6 +2305,15 @@ class TicketViewSet(
         pedido = request.FILES.get("pedido")
         if not all((informe, proforma, poa, pedido)):
             return Response({"detalle": "Para elevar a DAF se requieren informe técnico, cotización, POA y proveído de jefatura."}, status=400)
+
+        limite_caja_chica = Decimal(os.environ.get("SIA_LIMITE_CAJA_CHICA", "100"))
+        if ticket.costo_estimado is not None and ticket.costo_estimado > limite_caja_chica:
+            return Response(
+                {
+                    "detalle": f"El monto del requerimiento ({ticket.costo_estimado} Bs.) no puede ser mayor a {limite_caja_chica} Bs. Excede el límite de Caja Chica. Debe canalizarse por adquisiciones mayores."
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         solicitud = SolicitudCompra.objects.create(
             codigo=SolicitudCompra.generar_codigo(),

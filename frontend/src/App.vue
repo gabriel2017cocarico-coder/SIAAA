@@ -1,13 +1,13 @@
 <template>
   <RouterView />
   <FirmaDialogo />
-  <AsistenteVozModal />
+  <AsistenteChat />
 </template>
 
 <script setup>
 import { RouterView } from 'vue-router'
 import FirmaDialogo from './components/FirmaDialogo.vue'
-import AsistenteVozModal from './components/AsistenteVozModal.vue'
+import AsistenteChat from './components/AsistenteChat.vue'
 </script>
 
 <style>

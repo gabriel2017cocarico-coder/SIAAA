@@ -1,169 +1,176 @@
-import logging
-import re
+"""
+asistente/views.py
 
-from rest_framework import status
-from rest_framework.decorators import api_view, throttle_classes
+Endpoint principal del asistente de IA del sistema SIGTA.
+
+Ruta: POST /api/asistente/chat/
+Autenticación: Token requerido (IsAuthenticated).
+Body JSON: { "mensaje": "texto del usuario" }
+Respuesta: { "respuesta": "texto del asistente" }
+
+El endpoint es tolerante a fallos: si Ollama no está disponible,
+devuelve un mensaje de contingencia con HTTP 200 para no
+interrumpir la experiencia del usuario en el frontend.
+"""
+
+from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework.throttling import UserRateThrottle
+from rest_framework.permissions import IsAuthenticated
+from rest_framework import status
+import json
 
-from auditoria.utils import registrar_bitacora
+from django.http import HttpResponse, StreamingHttpResponse
 
-from .contexto import construir_contexto
-from .servicios import (
-    AsistenteError,
-    AsistenteNoDisponible,
-    AsistenteTiempoAgotado,
-    consultar_ollama,
+from . import voz
+from .contexto import obtener_contexto
+from .servicios import INSTRUCCION_IDENTIDAD, consultar_ollama, consultar_ollama_stream
+
+
+# ==============================================================
+# VISTA PRINCIPAL
+# ==============================================================
+
+MAX_PANTALLA = 1500
+
+INSTRUCCION_VOZ = (
+    "=== FORMATO DE RESPUESTA (MODO VOZ) ===\n"
+    "Tu respuesta se leerá en voz alta. Responde en máximo tres frases cortas y directas, "
+    "sin emojis, sin listas, sin viñetas, sin asteriscos ni formato markdown. "
+    "Di los números con claridad y no repitas la pregunta."
 )
 
+class ChatAsistenteView(APIView):
+    """
+    Recibe el mensaje del usuario, inyecta el contexto operativo
+    real del sistema, consulta Ollama y retorna la respuesta.
+    """
 
-logger = logging.getLogger(__name__)
+    permission_classes = [IsAuthenticated]
 
-MAXIMO_CARACTERES_MENSAJE = 1000
-MAXIMO_MENSAJES_HISTORIAL = 6
-MAXIMO_CARACTERES_HISTORIAL = 1500
+    def post(self, request):
 
-MENSAJE_NO_DISPONIBLE = (
-    "El asistente no está disponible en este momento. "
-    "Intente nuevamente en unos minutos o contacte a la UTIC."
-)
-MENSAJE_TIEMPO_AGOTADO = (
-    "El asistente está tardando demasiado en responder. "
-    "Intente con una pregunta más corta o vuelva a intentarlo."
-)
-MENSAJE_ERROR_MOTOR = (
-    "El asistente no pudo generar una respuesta. "
-    "Intente nuevamente más tarde."
-)
-MENSAJE_CODIGO_INVENTADO = (
-    "No encontré ese trámite entre los datos a los que su perfil "
-    "tiene acceso. Revise el estado de sus trámites desde su panel en SIA."
-)
+        # ----------------------------------------------------------
+        # 1. Validar entrada
+        # ----------------------------------------------------------
+        mensaje = request.data.get("mensaje", "").strip()
 
-# El último tramo exige un dígito para no confundir el formato
-# genérico que explica el modelo ("CMP-2026-NNNN") con un código real.
-PATRON_CODIGO_TRAMITE = re.compile(r"\b(?:SOP|MTO|CMP)-[A-Z0-9]+-[A-Z0-9]*\d[A-Z0-9]*\b")
+        if not mensaje:
+            return Response(
+                {"error": "El campo 'mensaje' es requerido y no puede estar vacío."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
+        if len(mensaje) > 2000:
+            return Response(
+                {"error": "El mensaje no puede superar los 2000 caracteres."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-class AsistenteThrottle(UserRateThrottle):
-    # Cada consulta ocupa la GPU del anfitrión varios segundos.
-    rate = "20/min"
+        # ----------------------------------------------------------
+        # 2. Obtener contexto del sistema para el usuario actual
+        # ----------------------------------------------------------
+        try:
+            contexto = obtener_contexto(request.user)
+        except Exception:
+            # Si falla la consulta de contexto, continúa sin él
+            contexto = "Contexto del sistema no disponible en este momento."
 
+        # ----------------------------------------------------------
+        # 3. Construir el prompt completo
+        # ----------------------------------------------------------
+        es_voz = str(request.data.get("modo", "")).strip().lower() == "voz"
+        pantalla = str(request.data.get("pantalla", "") or "").strip()[:MAX_PANTALLA]
 
-def _historial_valido(historial):
-    """Conserva solo los últimos turnos bien formados."""
+        bloque_pregunta = (
+            f"=== PREGUNTA DEL USUARIO ===\n"
+            f"{mensaje}\n"
+            f"=== FIN DE PREGUNTA ==="
+        )
+        # Prompt original: lo usa el motor de respaldo (búsqueda por palabras clave),
+        # sin instrucciones extra que puedan desviar la detección del tema.
+        prompt = f"{contexto}\n\n{bloque_pregunta}"
 
-    if not isinstance(historial, list):
-        return []
+        # Prompt para la IA: identidad de Tati, pantalla actual y estilo hablado.
+        # Orden pensado para la caché de Ollama: lo que casi no cambia va primero
+        # (identidad, estilo, contexto); lo que cambia en cada pregunta, al final.
+        partes = [INSTRUCCION_IDENTIDAD]
+        if es_voz:
+            partes.append(INSTRUCCION_VOZ)
+        partes.append(contexto)
+        if pantalla:
+            partes.append(
+                "=== PANTALLA QUE EL USUARIO ESTÁ VIENDO ===\n"
+                f"{pantalla}\n"
+                "=== FIN PANTALLA ==="
+            )
+        partes.append(bloque_pregunta)
+        prompt_ia = "\n\n".join(partes)
 
-    mensajes = []
-    for turno in historial[-MAXIMO_MENSAJES_HISTORIAL:]:
-        if not isinstance(turno, dict):
-            continue
+        # ----------------------------------------------------------
+        # 4. Consultar Ollama
+        # ----------------------------------------------------------
+        if request.data.get("stream"):
+            return self._responder_por_partes(prompt_ia, prompt, es_voz)
 
-        rol = turno.get("rol")
-        contenido = turno.get("contenido")
+        respuesta = consultar_ollama(prompt_ia, prompt_respaldo=prompt, voz=es_voz)
 
-        if rol not in ("usuario", "asistente") or not isinstance(contenido, str):
-            continue
-
-        contenido = contenido.strip()[:MAXIMO_CARACTERES_HISTORIAL]
-        if contenido:
-            mensajes.append({
-                "role": "user" if rol == "usuario" else "assistant",
-                "content": contenido,
-            })
-
-    return mensajes
-
-
-@api_view(["POST"])
-@throttle_classes([AsistenteThrottle])
-def chat(request):
-
-    mensaje = request.data.get("mensaje")
-
-    if not isinstance(mensaje, str) or not mensaje.strip():
+        # ----------------------------------------------------------
+        # 5. Retornar respuesta
+        # ----------------------------------------------------------
         return Response(
-            {"ok": False, "detalle": "Escriba o dicte una pregunta."},
-            status=status.HTTP_400_BAD_REQUEST,
+            {"respuesta": respuesta},
+            status=status.HTTP_200_OK,
         )
 
-    mensaje = mensaje.strip()
+    @staticmethod
+    def _responder_por_partes(prompt_ia, prompt_respaldo, es_voz):
+        """
+        Respuesta en NDJSON (una línea JSON por trozo):
+            {"delta": "texto parcial"} ... {"fin": true, "respuesta": "texto completo"}
+        """
+        def generar():
+            partes = []
+            for trozo in consultar_ollama_stream(prompt_ia, prompt_respaldo=prompt_respaldo, voz=es_voz):
+                partes.append(trozo)
+                yield json.dumps({"delta": trozo}, ensure_ascii=False) + "\n"
+            yield json.dumps({"fin": True, "respuesta": "".join(partes).strip()}, ensure_ascii=False) + "\n"
 
-    if len(mensaje) > MAXIMO_CARACTERES_MENSAJE:
-        return Response(
-            {
-                "ok": False,
-                "detalle": (
-                    "La pregunta es demasiado larga "
-                    f"(máximo {MAXIMO_CARACTERES_MENSAJE} caracteres)."
-                ),
-            },
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+        respuesta = StreamingHttpResponse(generar(), content_type="application/x-ndjson; charset=utf-8")
+        respuesta["Cache-Control"] = "no-cache"
+        respuesta["X-Accel-Buffering"] = "no"  # nginx: enviar cada trozo sin acumular
+        return respuesta
 
-    # El contexto va dentro del último mensaje del usuario y no
-    # como mensaje "system": Ollama descarta el SYSTEM del
-    # Modelfile cuando la petición trae su propio mensaje system.
-    contexto = construir_contexto(request.user)
-    mensajes = _historial_valido(request.data.get("historial"))
-    mensajes.append({
-        "role": "user",
-        "content": (
-            "CONTEXTO OPERATIVO (datos reales del sistema, "
-            "no los menciones si no son relevantes):\n"
-            f"{contexto}\n\n"
-            f"PREGUNTA DEL USUARIO:\n{mensaje}"
-        ),
-    })
 
-    try:
-        resultado = consultar_ollama(mensajes)
+# ==============================================================
+# VOZ DE TATI (texto → audio MP3, voz colombiana)
+# ==============================================================
 
-    except AsistenteTiempoAgotado as error:
-        logger.warning("Ollama agotó el tiempo de espera: %s", error)
-        return Response(
-            {"ok": False, "detalle": MENSAJE_TIEMPO_AGOTADO},
-            status=status.HTTP_504_GATEWAY_TIMEOUT,
-        )
+class VozTatiView(APIView):
+    """
+    POST /api/asistente/voz/
+    Body JSON: { "texto": "frase a leer" }
+    Respuesta: audio/mpeg  ·  503 si el servicio de voz no está disponible
+    (el frontend usa entonces la voz del navegador).
+    """
 
-    except AsistenteNoDisponible as error:
-        logger.error("Ollama no disponible: %s", error)
-        registrar_bitacora(
-            request,
-            accion="ASISTENTE_NO_DISPONIBLE",
-            modulo="ASISTENTE",
-            detalle=str(error)[:500],
-            nivel="ERROR",
-        )
-        return Response(
-            {"ok": False, "detalle": MENSAJE_NO_DISPONIBLE},
-            status=status.HTTP_503_SERVICE_UNAVAILABLE,
-        )
+    permission_classes = [IsAuthenticated]
 
-    except AsistenteError as error:
-        logger.error("Ollama devolvió un error: %s", error)
-        return Response(
-            {"ok": False, "detalle": MENSAJE_ERROR_MOTOR},
-            status=status.HTTP_502_BAD_GATEWAY,
-        )
-
-    # El modelo puede inventar códigos de trámite; ninguno que no
-    # venga del contexto del propio usuario llega a la pantalla.
-    respuesta = resultado["texto"]
-    inventados = (
-        set(PATRON_CODIGO_TRAMITE.findall(respuesta))
-        - set(PATRON_CODIGO_TRAMITE.findall(contexto))
-        - set(PATRON_CODIGO_TRAMITE.findall(mensaje))
-    )
-    if inventados:
-        logger.warning("Respuesta con códigos fuera del contexto: %s", sorted(inventados))
-        respuesta = MENSAJE_CODIGO_INVENTADO
-
-    return Response({
-        "ok": True,
-        "respuesta": respuesta,
-        "modelo": resultado["modelo"],
-        "duracion_ms": resultado["duracion_ms"],
-    })
+    def post(self, request):
+        texto = str(request.data.get("texto", "")).strip()
+        if not texto:
+            return Response({"error": "El campo 'texto' es requerido."}, status=status.HTTP_400_BAD_REQUEST)
+        if len(texto) > voz.MAX_CARACTERES:
+            return Response(
+                {"error": f"El texto no puede superar los {voz.MAX_CARACTERES} caracteres."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            audio = voz.sintetizar(texto)
+        except voz.VozNoDisponible:
+            return Response(
+                {"error": "La voz de Tati no está disponible en este momento."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        respuesta = HttpResponse(audio, content_type="audio/mpeg")
+        respuesta["Cache-Control"] = "private, max-age=86400"
+        return respuesta

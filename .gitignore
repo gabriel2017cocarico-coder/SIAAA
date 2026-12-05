@@ -1,16 +1,42 @@
+# Entornos virtuales
+.venv/
+env/
+venv/
+ENV/
+
+# Python
 __pycache__/
-*.pyc
-backend/.venv/
+*.py[cod]
+*$py.class
+*.log
+*.pot
+*.bak
 
-/respaldo-sia-*.bundle
-/.sia-respaldo/
-/backend/private/
-/backend/test-sia.log
+# Dependencias Node.js
+node_modules/
+frontend/node_modules/
+.npm
+package-lock.json.bak
 
-/backend/db.sqlite3
-/backend/staticfiles/
-/backend/media/
-/backend/private/
-/backend/*.log
-/tmp/
-/tools/
+# Compilados de Vite y Frontend
+dist/
+frontend/dist/
+.vite/
+frontend/.vite/
+
+# Archivos de SO y editores
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Respaldos binarios pesados (>50MB)
+*.bundle
+*.tar.gz
+*.zip
+
+# Base de datos SQLite permitida explícitamente para el equipo:
+!backend/db.sqlite3
+!db.sqlite3
