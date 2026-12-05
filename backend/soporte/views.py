@@ -787,6 +787,11 @@ class TicketViewSet(
     # ======================================================
     @action(detail=True, methods=["post"], url_path="cambiar-estado")
     def cambiar_estado(self, request, pk=None):
+        if not puede_operar_soporte(request.user):
+            return Response(
+                {"detalle": "Solo personal de soporte puede cambiar el estado del ticket."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         ticket = self.get_object()
         estado_dest = request.data.get("estado")
         if not estado_dest:
@@ -877,6 +882,8 @@ class TicketViewSet(
     # ======================================================
     @action(detail=True, methods=["post"], url_path="asignar-tecnico")
     def asignar_tecnico(self, request, pk=None):
+        if not tiene_permiso(request.user, "DESIGNAR_REVISION"):
+            return respuesta_sin_permiso("DESIGNAR_REVISION")
         ticket = self.get_object()
         tecnico_id = request.data.get("tecnico_id")
         if not tecnico_id:
@@ -1592,6 +1599,22 @@ class TicketViewSet(
             nivel="INFO",
         )
 
+        crear_notificacion(
+            tecnico,
+            ticket,
+            "INFO",
+            f"{ticket.codigo} · Ticket asignado",
+            f"Se te asignó el ticket {ticket.codigo}: {ticket.titulo}.",
+        )
+        for apoyo in ticket.especialistas_apoyo.all():
+            if apoyo.id != tecnico.id:
+                crear_notificacion(
+                    apoyo,
+                    ticket,
+                    "INFO",
+                    f"{ticket.codigo} · Apoyo designado",
+                    f"Quedaste como apoyo en el ticket {ticket.codigo}.",
+                )
 
         return respuesta_ticket(
             ticket,
@@ -2319,7 +2342,8 @@ class TicketViewSet(
             codigo=SolicitudCompra.generar_codigo(),
             titulo=f"Componente para ticket {ticket.codigo}",
             descripcion=ticket.especificaciones_tecnicas or ticket.componente_requerido,
-            solicitante=ticket.tecnico_asignado or ticket.solicitante,
+            # El expediente pertenece al usuario final del ticket, no al técnico.
+            solicitante=ticket.solicitante,
             area=ticket.area,
             tipo="COMPONENTE",
             cantidad=ticket.cantidad_componente,
@@ -2347,6 +2371,11 @@ class TicketViewSet(
             ticket.tecnico_asignado, ticket, "EXITO",
             f"{ticket.codigo} · Compra aprobada",
             f"Jefatura UTIC aprobó el requerimiento. Se generó el expediente {solicitud.codigo}.",
+        )
+        crear_notificacion(
+            ticket.solicitante, ticket, "EXITO",
+            f"{ticket.codigo} · Expediente de compra",
+            f"Se generó el expediente {solicitud.codigo} vinculado a tu ticket.",
         )
 
 

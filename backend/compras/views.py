@@ -395,7 +395,9 @@ class SolicitudCompraViewSet(
         # recibe directamente la solicitud de compra (no existe una
         # jefatura que se la asigne previamente), así que ve la misma
         # bandeja que el resto de los actores del proceso.
-        if tiene_permiso(usuario, "VER_COMPRAS") or es_jefe_administrativo_usuario(usuario) or self.action in ('aprobar', 'evaluar_daf', 'visto_bueno_director'):
+        # evaluar_daf / visto_bueno_director ya exigen permiso propio;
+        # no ampliar queryset por la acción legacy "aprobar".
+        if tiene_permiso(usuario, "VER_COMPRAS") or es_jefe_administrativo_usuario(usuario) or self.action in ('evaluar_daf', 'visto_bueno_director', 'rechazar'):
             return queryset
 
 
@@ -768,7 +770,30 @@ class SolicitudCompraViewSet(
     # ==========================================================
     @action(detail=True, methods=["post"], url_path="aprobar")
     def aprobar(self, request, pk=None):
+        """Compatibilidad R08: solo DAF (evaluación) o Director (visto bueno).
+        No sustituye evaluar-daf / visto-bueno-director; solo evita el
+        bypass de permisos del endpoint legacy."""
         solicitud = self.get_object()
+
+        if solicitud.estado == "CREADO_PENDIENTE_DAF":
+            if not tiene_permiso(request.user, "EVALUAR_EXPEDIENTE"):
+                return respuesta_sin_permiso("EVALUAR_EXPEDIENTE")
+            estado_destino = "EVALUADO_PENDIENTE_CERTIFICACION"
+        elif solicitud.estado == "VERIFICADO_PENDIENTE_AUTORIZACION":
+            if not tiene_permiso(request.user, "DAR_VISTO_BUENO"):
+                return respuesta_sin_permiso("DAR_VISTO_BUENO")
+            estado_destino = "APROBADO_PARA_DESEMBOLSO"
+        else:
+            return Response(
+                {
+                    "detalle": (
+                        f"La acción aprobar no aplica desde {solicitud.estado}. "
+                        "Use evaluar-daf, certificar-daf o visto-bueno-director."
+                    )
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
         ok_r08, err_r08, status_r08 = validar_regla_08_aprobacion(solicitud, request.user)
         if not ok_r08:
             return Response({"detalle": err_r08}, status=status_r08)
@@ -793,12 +818,7 @@ class SolicitudCompraViewSet(
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-        if solicitud.estado == "CREADO_PENDIENTE_DAF":
-            solicitud.estado = "EVALUADO_PENDIENTE_CERTIFICACION"
-        elif solicitud.estado == "VERIFICADO_PENDIENTE_AUTORIZACION":
-            solicitud.estado = "APROBADO_PARA_DESEMBOLSO"
-        else:
-            solicitud.estado = "APROBADO"
+        solicitud.estado = estado_destino
         solicitud.save()
         registrar_bitacora(request=request, accion="APROBAR_COMPRA", modulo="Compras", detalle=f"{solicitud.codigo}: Aprobada por {request.user.email}", nivel="INFO")
         return Response({
@@ -813,6 +833,16 @@ class SolicitudCompraViewSet(
     # ==========================================================
     @action(detail=False, methods=["get"], url_path="saldo-mensual")
     def saldo_mensual(self, request):
+        if not (
+            tiene_permiso(request.user, "VER_COMPRAS")
+            or tiene_permiso(request.user, "EVALUAR_EXPEDIENTE")
+            or tiene_permiso(request.user, "REGISTRAR_DESEMBOLSO")
+            or es_admin(request.user)
+        ):
+            return Response(
+                {"detalle": "No tiene permiso para consultar el saldo de Caja Chica."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         saldo_info = obtener_saldo_caja_chica()
         return Response({
             "fondo_mensual": float(saldo_info["fondo_mensual"]),
@@ -835,9 +865,6 @@ class SolicitudCompraViewSet(
         # rama de rechazo).
         solicitud = self.get_object()
 
-        if not tiene_permiso(request.user, "DAR_VISTO_BUENO"):
-            return respuesta_sin_permiso("DAR_VISTO_BUENO")
-
         if solicitud.cerrado_inmutable:
             return Response({"detalle": "El expediente está cerrado y es inmutable."}, status=status.HTTP_409_CONFLICT)
 
@@ -849,6 +876,21 @@ class SolicitudCompraViewSet(
 
         if solicitud.estado not in estados_rechazables:
             return Response({"detalle": f"Transición no permitida desde {solicitud.estado}."}, status=status.HTTP_409_CONFLICT)
+
+        # DAF rechaza en etapas de evaluación/certificación; Director
+        # en la de autorización. Ambos pueden actuar en cualquiera si
+        # tienen el permiso correspondiente.
+        if solicitud.estado in (
+            "CREADO_PENDIENTE_DAF",
+            "EVALUADO_PENDIENTE_CERTIFICACION",
+        ):
+            if not (
+                tiene_permiso(request.user, "EVALUAR_EXPEDIENTE")
+                or tiene_permiso(request.user, "DAR_VISTO_BUENO")
+            ):
+                return respuesta_sin_permiso("EVALUAR_EXPEDIENTE")
+        elif not tiene_permiso(request.user, "DAR_VISTO_BUENO"):
+            return respuesta_sin_permiso("DAR_VISTO_BUENO")
 
         motivo = str(request.data.get("motivo", "")).strip()
 

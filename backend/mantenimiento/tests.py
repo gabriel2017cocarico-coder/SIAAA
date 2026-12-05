@@ -366,6 +366,7 @@ class FlujoMantenimientoTests(APITestCase):
         solicitud = SolicitudCompra.objects.get(codigo=codigo)
         self.assertEqual(solicitud.origen_modulo, "MANTENIMIENTO")
         self.assertEqual(solicitud.requerimiento_mantenimiento_id, pk)
+        self.assertEqual(solicitud.solicitante_id, self.usuarios["SOLICITANTE"].id)
         self.assertEqual(solicitud.estado, "CREADO_PENDIENTE_DAF")
         self.assertEqual(solicitud.informe.read(5), b"%PDF-")
         self.assertEqual(solicitud.proforma.read(), b"cotizacion")
@@ -378,3 +379,42 @@ class FlujoMantenimientoTests(APITestCase):
 
         requerimiento = RequerimientoMantenimiento.objects.get(pk=pk)
         self.assertEqual(requerimiento.estado_compra_componente, "VIABLE")
+
+    def test_auxiliar_solo_ve_requerimientos_asignados(self):
+        propio = self.registrar("Asignado al auxiliar")
+        ajeno = self.registrar("Sin asignar al auxiliar")
+
+        self.autenticar("SERVICIOS_GENERALES")
+        self.client.post(
+            f"/api/mantenimiento/requerimientos/{propio}/validar-ticket/",
+            {"es_valido": True},
+            format="json",
+        )
+        self.client.post(
+            f"/api/mantenimiento/requerimientos/{propio}/clasificar-prioridad/",
+            {"prioridad": "MEDIA", "criterio_prioridad": "Prueba."},
+            format="json",
+        )
+        self.client.post(
+            f"/api/mantenimiento/requerimientos/{propio}/designar-revision/",
+            {"tecnico_id": self.usuarios["AUXILIAR_SERVICIOS_GENERALES"].id},
+            format="json",
+        )
+
+        self.autenticar("AUXILIAR_SERVICIOS_GENERALES")
+        r = self.client.get("/api/mantenimiento/requerimientos/")
+        self.assertEqual(r.status_code, 200, r.data)
+        items = r.data if isinstance(r.data, list) else r.data.get("results", r.data)
+        ids = [item["id"] for item in items]
+        self.assertIn(propio, ids)
+        self.assertNotIn(ajeno, ids)
+
+    def test_daf_no_puede_registrar_requerimiento(self):
+        self.autenticar("DAF")
+        r = self.client.post("/api/mantenimiento/requerimientos/", {
+            "titulo": "Intento indebido",
+            "descripcion": "DAF no registra mantenimiento",
+            "ubicacion": "Aula",
+            "evidencia_archivo": self.imagen(),
+        }, format="multipart")
+        self.assertEqual(r.status_code, 403, r.data)
