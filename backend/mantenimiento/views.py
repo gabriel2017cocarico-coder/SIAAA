@@ -1,3 +1,5 @@
+import os
+
 from usuarios.documentos import documentar, documentos_expediente, pdf_documento
 from decimal import Decimal, InvalidOperation
 
@@ -32,6 +34,7 @@ from rest_framework.response import Response
 
 from usuarios.models import (
     Area,
+    RolPermiso,
     Usuario,
     UsuarioRol,
     obtener_codigos_rol_efectivos,
@@ -174,6 +177,27 @@ def puede_operar_mantenimiento(usuario):
             "ENCARGADO_COMPRAS_ALMACEN",
         )
     )
+
+
+def tiene_permiso(usuario, codigo_permiso):
+    if es_admin(usuario):
+        return True
+
+    return (
+        RolPermiso.objects
+        .filter(
+            rol__codigo__in=obtener_roles(usuario),
+            rol__activo=True,
+            permiso__codigo=codigo_permiso,
+            permiso__activo=True,
+            activo=True,
+        )
+        .exists()
+    )
+
+
+def es_jefe_servicios_generales(usuario):
+    return es_admin(usuario) or tiene_rol(usuario, "SERVICIOS_GENERALES")
 
 
 # ==========================================================
@@ -333,29 +357,34 @@ class RequerimientoMantenimientoViewSet(
         if self.action == "list" and self.request.query_params.get("propias") == "1":
             return queryset.filter(solicitante=usuario)
 
-        # ADMIN y personal de mantenimiento ven todos
-        if puede_operar_mantenimiento(
-            usuario
-        ):
+        from django.db.models import Q
 
+        # Jefe SG y admin: bandeja completa.
+        if es_jefe_servicios_generales(usuario):
             return queryset
 
+        # Auxiliar: solo los asignados (y los que él mismo registró).
+        if tiene_rol(usuario, "AUXILIAR_SERVICIOS_GENERALES"):
+            return queryset.filter(
+                Q(auxiliar_asignado=usuario) | Q(solicitante=usuario)
+            )
+
+        # Almacén: solo requerimientos con compra / en espera de compra.
+        if tiene_rol(usuario, "ENCARGADO_COMPRAS_ALMACEN"):
+            return queryset.filter(
+                Q(derivado_compra=True)
+                | (Q(codigo_compra_vinculada__isnull=False) & ~Q(codigo_compra_vinculada=""))
+                | Q(estado__codigo="EN_ESPERA_COMPRA")
+                | Q(estado_compra_componente__in=["SOLICITADA", "VIABLE"])
+            )
 
         # Director: acceso de solo lectura a los requerimientos
         # ya finalizados (BPMN: "Director recibe los reportes").
-        # No opera el flujo, por eso no entra en
-        # puede_operar_mantenimiento.
         if tiene_rol(usuario, "DIRECTOR"):
-
-            # La Dirección ve los informes que la jefatura le elevó
-            # (para acusar recibo) y los ya finalizados.
-            from django.db.models import Q
-
             return queryset.filter(
                 Q(informe_elevado_en__isnull=False)
                 | Q(estado__codigo="FINALIZADO")
             )
-
 
         # Solicitante solamente ve sus requerimientos
         return queryset.filter(
@@ -373,6 +402,16 @@ class RequerimientoMantenimientoViewSet(
         *args,
         **kwargs
     ):
+        if not tiene_permiso(request.user, "REGISTRAR_REQUERIMIENTO_MANTENIMIENTO"):
+            return Response(
+                {
+                    "detalle": (
+                        "No tiene permiso REGISTRAR_REQUERIMIENTO_MANTENIMIENTO "
+                        "para registrar requerimientos."
+                    )
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         serializer = self.get_serializer(
             data=request.data
@@ -1199,7 +1238,8 @@ class RequerimientoMantenimientoViewSet(
                 or requerimiento.producto_requerido
                 or ""
             ),
-            solicitante=request.user,
+            # Expediente del usuario final del requerimiento, no del jefe SG.
+            solicitante=requerimiento.solicitante,
             area=requerimiento.area,
             tipo="COMPONENTE",
             cantidad=requerimiento.cantidad_requerida or 1,

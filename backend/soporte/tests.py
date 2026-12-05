@@ -141,7 +141,7 @@ class FlujoSoporteCompraTests(APITestCase):
         solicitud = SolicitudCompra.objects.get(codigo=codigo_compra)
         self.assertEqual(solicitud.origen_modulo, "SOPORTE")
         self.assertEqual(solicitud.ticket_soporte_id, pk)
-        self.assertEqual(solicitud.solicitante_id, self.usuarios["ESPECIALISTA"].id)
+        self.assertEqual(solicitud.solicitante_id, self.usuarios["SOLICITANTE"].id)
         self.assertEqual(solicitud.cantidad, 2)
         self.assertTrue(solicitud.informe)
         self.assertTrue(solicitud.proforma)
@@ -430,3 +430,59 @@ class FlujoSoporteCompraTests(APITestCase):
         ticket.refresh_from_db()
         self.assertEqual(ticket.estado.codigo, "EN_EJECUCION")
         self.assertIsNotNone(ticket.inicio_atencion_en)
+
+    def test_solicitante_no_puede_cambiar_estado_ni_asignar_tecnico(self):
+        pk = self.crear_ticket_en_ejecucion("Control de permisos", "PC")
+        self.autenticar("SOLICITANTE")
+        r = self.client.post(
+            f"/api/soporte/tickets/{pk}/cambiar-estado/",
+            {"estado": "CERRADO"},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 403, r.data)
+        r = self.client.post(
+            f"/api/soporte/tickets/{pk}/asignar-tecnico/",
+            {"tecnico_id": self.usuarios["ESPECIALISTA"].id},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 403, r.data)
+
+    def test_designar_notifica_al_especialista(self):
+        from soporte.models import NotificacionSoporte
+
+        self.autenticar("SOLICITANTE")
+        r = self.client.post("/api/soporte/tickets/", {
+            "titulo": "Notificar asignación",
+            "descripcion": "Prueba de notificación al designar.",
+            "area": self.area.id,
+            "ubicacion": "Lab",
+            "equipo_afectado": "PC",
+            "categoria": self.categoria.id,
+            "evidencia_archivo": SimpleUploadedFile(
+                "evidencia.jpg", b"contenido-de-prueba", content_type="image/jpeg"
+            ),
+        }, format="multipart")
+        self.assertEqual(r.status_code, 201, r.data)
+        pk = r.data["ticket"]["id"] if "ticket" in r.data else r.data["id"]
+
+        self.autenticar("JEFE_UTIC")
+        self.client.post(f"/api/soporte/tickets/{pk}/validar-ticket/", {}, format="json")
+        self.client.post(
+            f"/api/soporte/tickets/{pk}/clasificar-prioridad/",
+            {"prioridad": "MEDIA", "criterio_tecnico": "Prueba."},
+            format="json",
+        )
+        NotificacionSoporte.objects.filter(destinatario=self.usuarios["ESPECIALISTA"]).delete()
+        r = self.client.post(
+            f"/api/soporte/tickets/{pk}/designar-revision/",
+            {"tecnico_id": self.usuarios["ESPECIALISTA"].id},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertTrue(
+            NotificacionSoporte.objects.filter(
+                destinatario=self.usuarios["ESPECIALISTA"],
+                ticket_id=pk,
+                tipo="INFO",
+            ).exists()
+        )

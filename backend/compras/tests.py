@@ -334,3 +334,31 @@ class SeguridadFlujoComprasTests(APITestCase):
         self.autenticar("TESORERIA")
         r = self.client.post(f"/api/compras/solicitudes/{pk}/desembolsar/", {"monto_desembolsado": "1.00", "responsable_adquisicion": "X"}, format="json")
         self.assertEqual(r.status_code, 409, r.data)
+
+    def test_solicitante_no_puede_usar_aprobar_legacy(self):
+        pk = self.crear_solicitud()
+        self.autenticar("SOLICITANTE")
+        r = self.client.post(f"/api/compras/solicitudes/{pk}/aprobar/", {}, format="json")
+        self.assertEqual(r.status_code, 403, r.data)
+
+    def test_daf_puede_rechazar_en_evaluacion(self):
+        pk = self.crear_solicitud()
+        self.autenticar("DAF")
+        r = self.client.post(
+            f"/api/compras/solicitudes/{pk}/rechazar/",
+            {"motivo": "Documentación incompleta para evaluación."},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.data["estado"], "RECHAZADO")
+
+    def test_solicitante_no_consulta_saldo_mensual(self):
+        self.autenticar("SOLICITANTE")
+        r = self.client.get("/api/compras/solicitudes/saldo-mensual/")
+        self.assertEqual(r.status_code, 403, r.data)
+
+    def test_daf_consulta_saldo_mensual(self):
+        self.autenticar("DAF")
+        r = self.client.get("/api/compras/solicitudes/saldo-mensual/")
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertIn("saldo_restante", r.data)
