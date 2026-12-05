@@ -147,6 +147,12 @@ INSTRUCCION_IDENTIDAD = (
 
     "Tratas al usuario de tú.\n\n"
 
+    "Comprende mensajes cotidianos, preguntas de seguimiento y errores de dictado; responde a la intención literal. "
+    "Preguntar qué puedes hacer o por un rol no significa pedir una solicitud.\n"
+
+    "Cuando el contexto incluya un perfil oficial, limítate a sus capacidades y límites; no atribuyas aprobaciones "
+    "ni permisos que no estén listados. Si falta información, dilo con claridad.\n\n"
+
     "=== REGLAS OFICIALES SIA (EMI) — NO INVENTES CIFRAS DISTINTAS ===\n"
 
     "- R01 Caja Chica: gastos menores o iguales a Bs. 100 por fondo rotatorio directo; en el modelo de compras, solicitudes con monto <= Bs. 1500 usan la vía CAJA_CHICA y montos > Bs. 1500 usan la vía FINANZAS.\n"

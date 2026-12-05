@@ -1756,9 +1756,15 @@ async function continuarCreacion(texto) {
   if (!borrador) return ''
   const valor = texto.trim()
   const normal = normalizarCreacion(valor)
-  if (/^(cancelar|cancela|olvidalo|no crear)\b/i.test(valor)) {
+    .replace(/[¿?¡!,.;:]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (
+    /^(?:cancelar|cancela|olvidalo|no\s+(?:crear|quiero|deseo)|no\s+era\s+eso)\b/.test(normal)
+    || /\b(?:te\s+confundiste|me\s+confundiste|te\s+equivocaste|pregunte\s+otra\s+cosa)\b/.test(normal)
+  ) {
     borradorCreacion = null
-    return agregarRespuestaLocal('Creación cancelada. No se registró ninguna solicitud.')
+    return agregarRespuestaLocal('Perdón, interpreté mal tu mensaje. No iniciaré ni registraré una solicitud. Cuéntame qué querías consultar.')
   }
   if (borrador.paso === -1) {
     if (/mantenimiento|aire|puerta|electricidad|infraestructura|bano|luz|fuga/.test(normal)) {

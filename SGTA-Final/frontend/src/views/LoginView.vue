@@ -368,6 +368,8 @@ async function iniciarSesion() {
               password:
                 password.value,
 
+              skip_2fa: true,
+
             }),
 
         }

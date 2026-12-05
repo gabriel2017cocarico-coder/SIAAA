@@ -26,6 +26,16 @@ class AsistenteRolesYCopilotoTests(TestCase):
         self.assertIn("Solicitante", r_func.data["respuesta"])
         self.assertEqual(r_func.data["origen"], "consulta_sia")
 
+        r_capacidades = client.post(
+            "/api/asistente/chat/",
+            {"mensaje": "Y qué puedes hacer un jefe de mantenimiento?", "stream": False},
+            format="json",
+        )
+        self.assertEqual(r_capacidades.status_code, 200)
+        self.assertNotEqual(r_capacidades.data.get("accion", {}).get("tipo"), "CREAR_SOLICITUD")
+        self.assertIn("carga actual de los auxiliares de mantenimiento", r_capacidades.data["respuesta"])
+        self.assertIn("certificaciones presupuestarias", r_capacidades.data["respuesta"])
+
         r_crear = client.post("/api/asistente/chat/", {"mensaje": "quiero crear una solicitud"}, format="json")
         self.assertEqual(r_crear.status_code, 200)
         self.assertEqual(r_crear.data.get("accion", {}).get("tipo"), "CREAR_SOLICITUD")

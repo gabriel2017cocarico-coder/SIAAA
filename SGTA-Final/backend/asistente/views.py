@@ -37,11 +37,9 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework import status
 
 import json
-
 import logging
-
 import re
-
+import unicodedata
 from difflib import get_close_matches
 
 
@@ -55,6 +53,7 @@ from . import voz
 from .contexto import obtener_contexto
 
 from .roles import (
+    PERFILES_ROL,
     es_solo_superuser_tecnico,
     obtener_roles_efectivos_ordenados,
     resumen_capacidades_rol,
@@ -82,6 +81,35 @@ from auditoria.utils import registrar_bitacora
 MAX_PANTALLA = 1500
 
 logger = logging.getLogger(__name__)
+
+
+def _normalizar_busqueda(texto):
+    sin_tildes = unicodedata.normalize("NFD", str(texto or "").casefold())
+    return re.sub(r"\s+", " ", "".join(c for c in sin_tildes if not unicodedata.combining(c))).strip()
+
+
+def _perfil_rol_mencionado(texto):
+    consulta = _normalizar_busqueda(texto)
+    for codigo, perfil in PERFILES_ROL.items():
+        nombres = (
+            perfil["nombre"].split(" (", 1)[0].strip(),
+            codigo.replace("_", " "),
+        )
+        if any(
+            re.search(rf"\b{re.escape(_normalizar_busqueda(nombre))}\b", consulta)
+            for nombre in nombres
+        ):
+            return perfil
+    return None
+
+
+def _respuesta_capacidades_rol(perfil):
+    capacidades = "\n".join(f"• {capacidad}" for capacidad in perfil["puede_hacer"])
+    limites = "\n".join(f"• {limite}" for limite in perfil["no_puede_hacer"])
+    return (
+        f"Claro. Como Tati, puedo apoyar al rol de {perfil['nombre']} con:\n{capacidades}\n\n"
+        f"Mis límites son:\n{limites}\n\n¿Quieres que te explique alguna de estas tareas?"
+    )
 
 
 
@@ -174,12 +202,22 @@ class ChatAsistenteView(APIView):
 
 
         texto = mensaje.casefold().translate(str.maketrans("áéíóú", "aeiou"))
+        texto_pregunta = re.sub(r"^[\s¿¡]+", "", texto)
+        texto_pregunta = re.sub(
+            r"^(?:(?:oye|y|pero|entonces|disculpa)[,\s]+)+",
+            "",
+            texto_pregunta,
+        )
+        texto_pregunta = re.sub(r"^[\s¿¡]+", "", texto_pregunta)
         roles_usuario = obtener_roles_efectivos_ordenados(request.user)
 
         # ----------------------------------------------------------
         # Bloqueo explícito de acciones reservadas a firma/aprobación humana (R08/R10)
         # ----------------------------------------------------------
-        es_pregunta_como = bool(re.match(r"^(?:como|cual(?:es)?|que|donde|cuando|por que|quien|explica\w*)\b", texto))
+        es_pregunta_como = bool(re.match(
+            r"^(?:como|cual(?:es)?|que|donde|cuando|por que|quien|explica\w*)\b",
+            texto_pregunta,
+        ))
         pide_accion_prohibida = not es_pregunta_como and bool(re.search(
             r"\b(?:aprueba\w*|aprobar|autoriz\w*|certific\w*|desembols\w*|pagar|paga\b|firm\w*|cierra|cerrar|rechaz\w*|anul\w*|dame visto bueno|dar visto bueno|autoaprob\w*)\b"
             r".{0,45}\b(?:compra|solicitud|expediente|ticket|orden|requerimiento|presupuesto|fondos|acta|cmp-|sop-|mto-|mnt-)\b",
@@ -203,11 +241,25 @@ class ChatAsistenteView(APIView):
                 "origen": "rbac",
             }, status=status.HTTP_200_OK)
 
+        perfil_mencionado = _perfil_rol_mencionado(texto_pregunta) if es_pregunta_como else None
+        pregunta_sobre_capacidades = (
+            re.search(r"\b(?:puedes|puedo|ayudas|apoyas)\b", texto_pregunta)
+            and re.search(r"\b(?:hacer|ayudar|apoyar)\b", texto_pregunta)
+        )
+        if perfil_mencionado and pregunta_sobre_capacidades:
+            return Response(
+                {
+                    "respuesta": _respuesta_capacidades_rol(perfil_mencionado),
+                    "origen": "consulta_sia",
+                },
+                status=status.HTTP_200_OK,
+            )
+
         es_creacion = not es_pregunta_como and (
 
             bool(re.search(
 
-                r"\b(?:cre\w*|gener\w*|registr\w*|abr\w*|levant\w*|hac\w*|pedir|pido|solicit\w*|report\w*)\b"
+                r"\b(?:cre\w*|gener\w*|registr\w*|abr\w*|levant\w*|hazme|hagamos|pedir|pido|solicit\w*|report\w*)\b"
 
                 r".{0,40}\b(?:ticket|solicitud|orden|requerimiento|soporte|mantenimiento|falla|averia|problema)\b",
 
@@ -221,7 +273,7 @@ class ChatAsistenteView(APIView):
 
                 "crear solicitud", "creame una solicitud", "registra una solicitud",
 
-                "nueva solicitud", "nuevo ticket",
+                "nueva solicitud", "nuevo ticket", "hacer una solicitud", "hacer solicitud",
 
             ))
 
@@ -322,7 +374,7 @@ class ChatAsistenteView(APIView):
                 payload["accion"] = {"tipo": "NAVEGACION", "ruta": "/usuario/mis-solicitudes"}
             return Response(payload, status=status.HTTP_200_OK)
 
-        es_consulta_general = bool(re.match(r"^(?:como\b(?!\s+llego)|que|cual(?:es)?|por que|explica\w*|cuant[oa]s?)\b", texto))
+        es_consulta_general = bool(re.match(r"^(?:como\b(?!\s+llego)|que|cual(?:es)?|por que|explica\w*|cuant[oa]s?)\b", texto_pregunta))
 
         intencion_navegar = not es_consulta_general and (
 
@@ -468,6 +520,16 @@ class ChatAsistenteView(APIView):
 
             contexto = "Contexto del sistema no disponible en este momento."
 
+        if perfil_mencionado:
+            contexto += (
+                "\n\n=== PERFIL OFICIAL DEL ROL MENCIONADO ===\n"
+                f"Nombre: {perfil_mencionado['nombre']}\n"
+                f"Participación: {perfil_mencionado['participacion']}\n"
+                "Tati puede apoyar con:\n- "
+                + "\n- ".join(perfil_mencionado["puede_hacer"])
+                + "\nLímites:\n- "
+                + "\n- ".join(perfil_mencionado["no_puede_hacer"])
+            )
 
 
         # ----------------------------------------------------------

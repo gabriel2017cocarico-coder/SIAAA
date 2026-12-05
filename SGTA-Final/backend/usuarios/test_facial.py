@@ -65,8 +65,18 @@ class BiometriaFacialTests(TestCase):
         self.assertEqual(r_reg.status_code, 200)
         self.assertTrue(r_reg.data["face_2fa_enabled"])
 
-        # 4. Login con contraseña dispara 2FA facial
+        # 4. Contraseña y reconocimiento facial son métodos de ingreso independientes.
         anon = APIClient()
+        r_password = anon.post(
+            "/api/usuarios/login/",
+            {"email": "solicitante@emi.edu.bo", "password": "Hola123*", "skip_2fa": True},
+            format="json",
+        )
+        self.assertEqual(r_password.status_code, 200)
+        self.assertIn("token", r_password.data)
+        self.assertNotIn("requires_2fa", r_password.data)
+
+        # Los clientes que no eligen ingreso solo con contraseña conservan el desafío facial.
         r_login = anon.post("/api/usuarios/login/", {"email": "solicitante@emi.edu.bo", "password": "Hola123*"}, format="json")
         self.assertEqual(r_login.status_code, 200)
         self.assertTrue(r_login.data["requires_2fa"])
