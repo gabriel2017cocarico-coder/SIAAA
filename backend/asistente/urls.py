@@ -6,10 +6,17 @@ Se registran bajo el prefijo: api/asistente/
 """
 
 from django.urls import path
-from .views import ChatAsistenteView, VozTatiView
+from .views import ChatAsistenteView, SugerenciasAsistenteView, VozTatiView
 
 
 urlpatterns = [
+
+    # GET /api/asistente/sugerencias/
+    path(
+        "sugerencias/",
+        SugerenciasAsistenteView.as_view(),
+        name="asistente-sugerencias",
+    ),
 
     # POST /api/asistente/chat/
     path(

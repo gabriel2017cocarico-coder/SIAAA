@@ -845,14 +845,6 @@ class TicketViewSet(
                 "detalle": "Solo el solicitante original puede reabrir el ticket."
             }, status=status.HTTP_403_FORBIDDEN)
 
-        from datetime import timedelta
-        dias_max = int(os.environ.get("SIA_DIAS_REAPERTURA", 7))
-        cierre = ticket.fecha_cierre or ticket.cerrado_en
-        if cierre and timezone.now() > cierre + timedelta(days=dias_max):
-            return Response({
-                "detalle": f"No es posible reabrir el ticket. Ha superado el plazo máximo de {dias_max} días desde su cierre."
-            }, status=status.HTTP_400_BAD_REQUEST)
-
         est_proceso = EstadoTicket.objects.filter(codigo="EN_PROCESO").first() or EstadoTicket.objects.filter(codigo="ASIGNADO").first()
         ticket.estado = est_proceso
         ticket.fecha_cierre = None
@@ -895,21 +887,13 @@ class TicketViewSet(
             except Usuario.DoesNotExist:
                 return Response({"detalle": "El técnico no existe o está inactivo."}, status=status.HTTP_400_BAD_REQUEST)
 
-            max_tickets = int(os.environ.get("SIA_MAX_TICKETS_TECNICO", 1))
-            codigos_activos = [
-                "ABIERTO", "NUEVO", "BORRADOR",
-                "EN_PROCESO", "ASIGNADO", "EN_ANALISIS", "EN_EJECUCION", "EN_DIAGNOSTICO"
-            ]
             activos_count = Ticket.objects.filter(
                 tecnico_asignado=tecnico,
-                estado__codigo__in=codigos_activos
+                estado__codigo__in=[
+                    "ABIERTO", "NUEVO", "BORRADOR",
+                    "EN_PROCESO", "ASIGNADO", "EN_ANALISIS", "EN_EJECUCION", "EN_DIAGNOSTICO"
+                ]
             ).exclude(id=ticket.id).count()
-
-            if activos_count >= max_tickets:
-                return Response(
-                    {"detalle": f"El técnico {tecnico.nombre_completo or tecnico.email} ya tiene el límite máximo de {max_tickets} tickets activos asignados."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
 
             ticket.tecnico_asignado = tecnico
             ticket.save(update_fields=["tecnico_asignado"])
@@ -1469,26 +1453,6 @@ class TicketViewSet(
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # R07: Validar límite máximo de 5 tickets activos por técnico
-        max_tickets = int(os.environ.get("SIA_MAX_TICKETS_TECNICO", 1))
-        codigos_activos = [
-            "ABIERTO", "NUEVO", "BORRADOR",
-            "EN_PROCESO", "ASIGNADO", "EN_ANALISIS", "EN_EJECUCION", "EN_DIAGNOSTICO"
-        ]
-        activos_count = Ticket.objects.filter(
-            tecnico_asignado=tecnico,
-            estado__codigo__in=codigos_activos
-        ).exclude(id=ticket.id).count()
-
-        if activos_count >= max_tickets:
-            return Response(
-                {
-                    "detalle": f"El técnico {tecnico.nombre_completo or tecnico.email} ya tiene el límite máximo de {max_tickets} tickets activos asignados."
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-
         tiene_rol_especialista = (
             UsuarioRol.objects
             .filter(
@@ -1898,16 +1862,6 @@ class TicketViewSet(
         except (ValueError, TypeError, InvalidOperation):
             return Response({"detalle": "Cantidad o costo estimado inválido."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # R01: Límite de Caja Chica (SIA_LIMITE_CAJA_CHICA)
-        limite_caja_chica = Decimal(os.environ.get("SIA_LIMITE_CAJA_CHICA", "100"))
-        if ticket.costo_estimado is not None and ticket.costo_estimado > limite_caja_chica:
-            return Response(
-                {
-                    "costo_estimado": f"El monto estimado ({ticket.costo_estimado} Bs.) no puede ser mayor a {limite_caja_chica} Bs. Excede el límite de Caja Chica. Debe canalizarse mediante el proceso formal de adquisiciones mayores.",
-                    "detalle": f"El monto estimado ({ticket.costo_estimado} Bs.) no puede ser mayor a {limite_caja_chica} Bs. Excede el límite de Caja Chica. Debe canalizarse mediante el proceso formal de adquisiciones mayores."
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
         if request.FILES.get("informe_compra"):
             ticket.informe_compra = request.FILES["informe_compra"]
         cotizacion = request.FILES.get("cotizacion_archivo")
@@ -2046,24 +2000,6 @@ class TicketViewSet(
                 {"costo_estimado": "Monto estimado inválido."},
                 status=status.HTTP_400_BAD_REQUEST
             )
-
-        # R01: Límite de Caja Chica (SIA_LIMITE_CAJA_CHICA)
-        limite_caja_chica = Decimal(os.environ.get("SIA_LIMITE_CAJA_CHICA", "100"))
-        if costo_estimado is not None and costo_estimado > limite_caja_chica:
-            return Response(
-                {
-                    "costo_estimado": (
-                        f"El monto estimado ({costo_estimado} Bs.) no puede ser mayor a {limite_caja_chica} Bs. Excede el límite de Caja Chica. "
-                        "Debe canalizarse mediante el proceso formal de adquisiciones mayores."
-                    ),
-                    "detalle": (
-                        f"El monto estimado ({costo_estimado} Bs.) no puede ser mayor a {limite_caja_chica} Bs. Excede el límite de Caja Chica. "
-                        "Debe canalizarse mediante el proceso formal de adquisiciones mayores."
-                    )
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
 
         ticket.requiere_compra = True
         ticket.cantidad_componente = cantidad
@@ -2328,15 +2264,6 @@ class TicketViewSet(
         pedido = request.FILES.get("pedido")
         if not all((informe, proforma, poa, pedido)):
             return Response({"detalle": "Para elevar a DAF se requieren informe técnico, cotización, POA y proveído de jefatura."}, status=400)
-
-        limite_caja_chica = Decimal(os.environ.get("SIA_LIMITE_CAJA_CHICA", "100"))
-        if ticket.costo_estimado is not None and ticket.costo_estimado > limite_caja_chica:
-            return Response(
-                {
-                    "detalle": f"El monto del requerimiento ({ticket.costo_estimado} Bs.) no puede ser mayor a {limite_caja_chica} Bs. Excede el límite de Caja Chica. Debe canalizarse por adquisiciones mayores."
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
 
         solicitud = SolicitudCompra.objects.create(
             codigo=SolicitudCompra.generar_codigo(),

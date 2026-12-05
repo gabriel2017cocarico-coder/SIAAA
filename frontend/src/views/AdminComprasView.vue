@@ -215,7 +215,7 @@
           >✕</button>
         </div>
 
-        <div class="documento-body" @scroll="onModalScroll"><DocumentosExpediente v-if="compraSeleccionada" base="/api/compras/solicitudes" :id="compraSeleccionada.id" /><CotizacionesCompra v-if="compraSeleccionada" :id="compraSeleccionada.id" />
+        <div class="documento-body" @scroll="onModalScroll"><DocumentosExpediente v-if="compraSeleccionada" base="/api/compras/solicitudes" :id="compraSeleccionada.id" /><CotizacionesCompra v-if="compraSeleccionada" :id="compraSeleccionada.id" :editable="['CREADO_PENDIENTE_DAF', 'EVALUADO_PENDIENTE_CERTIFICACION', 'FONDOS_DESEMBOLSADOS'].includes(compraSeleccionada?.estado)" />
 
           <div
             :class="['estado-banner', claseBucket(bucketEstado(compraSeleccionada?.estado))]"

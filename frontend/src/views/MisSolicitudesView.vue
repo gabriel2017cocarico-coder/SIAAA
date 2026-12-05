@@ -224,7 +224,7 @@
           <p>Los resultados técnicos que requieran su confirmación aparecerán aquí.</p>
         </div>
         <div v-else class="verification-list">
-          <article v-for="item in verificacionesPendientes" :key="item.id" class="verification-card">
+          <article v-for="item in verificacionesPendientes" :key="`${item.proceso}-${item.id}`" class="verification-card">
             <div class="verification-card__head">
               <strong>{{ item.codigo }}</strong>
               <span class="status warning">Pendiente de conformidad</span>
@@ -233,7 +233,7 @@
             <dl>
               <div v-if="item.equipo_afectado"><dt>Equipo</dt><dd>{{ item.equipo_afectado }}</dd></div>
               <div v-if="item.ubicacion"><dt>Ubicación</dt><dd>{{ item.ubicacion }}</dd></div>
-              <div v-if="item.tecnico_nombre"><dt>Técnico</dt><dd>{{ item.tecnico_nombre }}</dd></div>
+              <div v-if="item.tecnico_nombre || item.auxiliar_nombre"><dt>Técnico</dt><dd>{{ item.tecnico_nombre || item.auxiliar_nombre }}</dd></div>
               <div v-if="item.pruebas_en"><dt>Fecha de atención</dt><dd>{{ formatearFecha(item.pruebas_en) }}</dd></div>
             </dl>
             <button type="button" class="primary verification-open" @click="abrirVerificacion(item)">Ver resultado</button>
@@ -1302,7 +1302,9 @@ watch(() => route.query, query => {
   mostrarDetalle.value = false
 })
 const verificacionesPendientes = computed(() => solicitudes.value.filter(
-  item => item.proceso === 'SOPORTE' && item.estado_codigo === 'PENDIENTE_CONFORMIDAD'
+  item =>
+    (item.proceso === 'SOPORTE' && item.estado_codigo === 'PENDIENTE_CONFORMIDAD')
+    || (item.proceso === 'MANTENIMIENTO' && item.estado_codigo === 'INFORME_REGISTRADO')
 ))
 const informesDisponibles = computed(() => {
   const item = solicitudSeleccionada.value
@@ -1772,7 +1774,8 @@ function bucketEstado(
 
 
   if (
-    estado === 'PENDIENTE_CONFORMIDAD'
+    estado === 'PENDIENTE_CONFORMIDAD' ||
+    estado === 'INFORME_REGISTRADO'
   ) {
     return 'POR_VALIDAR'
   }
@@ -1999,14 +2002,14 @@ function pasosSolicitud(item) {
     ? 0
     : ['EN_ANALISIS'].includes(estado)
       ? 1
-      : ['ASIGNADO', 'EN_DIAGNOSTICO', 'EN_EJECUCION', 'EN_VERIFICACION'].includes(estado)
+      : ['ASIGNADO', 'EN_DIAGNOSTICO', 'EN_EJECUCION', 'EN_VERIFICACION', 'EN_MANTENIMIENTO', 'PRUEBAS_TECNICAS'].includes(estado)
         ? 2
-        : estado === 'PENDIENTE_CONFORMIDAD'
+        : ['PENDIENTE_CONFORMIDAD', 'INFORME_REGISTRADO'].includes(estado)
           ? 3
-          : estado === 'PENDIENTE_INFORME_FINAL'
+          : ['PENDIENTE_INFORME_FINAL', 'CONFORMIDAD_INFORMADA'].includes(estado)
             ? 4
             : 5
-  const finalizado = ['CERRADO', 'FINALIZADO', 'ARCHIVADO'].includes(estado)
+  const finalizado = ['CERRADO', 'FINALIZADO', 'ARCHIVADO', 'CERRADO_ARCHIVADO'].includes(estado)
   return nombres.map((nombre, indice) => ({
     nombre,
     completado: finalizado || indice < indiceActual,
@@ -2015,8 +2018,8 @@ function pasosSolicitud(item) {
 }
 
 function etiquetaEstadoSolicitante(item) {
-  if (item?.estado_codigo === 'PENDIENTE_CONFORMIDAD') return 'Pendiente de verificación'
-  if (item?.estado_codigo === 'PENDIENTE_INFORME_FINAL') return 'Pendiente de informe final'
+  if (item?.estado_codigo === 'PENDIENTE_CONFORMIDAD' || item?.estado_codigo === 'INFORME_REGISTRADO') return 'Pendiente de verificación'
+  if (item?.estado_codigo === 'PENDIENTE_INFORME_FINAL' || item?.estado_codigo === 'CONFORMIDAD_INFORMADA') return 'Pendiente de informe final'
   return item?.estado_nombre || item?.estado_codigo || 'Registrado'
 }
 

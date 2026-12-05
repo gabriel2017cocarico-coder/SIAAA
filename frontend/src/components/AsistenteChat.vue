@@ -147,6 +147,19 @@
               </svg>
             </button>
 
+            <!-- Botón Catálogo completo de consultas del rol -->
+            <button
+              class="sia-ventana__btn-accion"
+              :class="{ 'sia-ventana__btn-accion--activo': mostrarCatalogo }"
+              @click="toggleCatalogo"
+              aria-label="Ver todas las consultas de mi rol"
+              title="Ver todas las consultas que puedes hacer según tu rol"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" width="16" height="16">
+                <path d="M11 18h2v-2h-2v2zm1-16C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-14c-2.21 0-4 1.79-4 4h2c0-1.1.9-2 2-2s2 .9 2 2c0 2-3 1.75-3 5h2c0-2.25 3-2.5 3-5 0-2.21-1.79-4-4-4z"/>
+              </svg>
+            </button>
+
             <!-- Botón Nueva Conversación -->
             <button class="sia-ventana__btn-accion" @click="limpiarChat" :disabled="cargando" aria-label="Reiniciar chat" title="Reiniciar chat">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" width="16" height="16">
@@ -170,6 +183,27 @@
 
         <!-- MODIFICACION1: estado de la solicitud separado del flujo de voz de Tati. -->
         <p class="sia-consulta-estado" role="status" aria-live="polite" aria-atomic="true">{{ estadoConsulta }}</p>
+
+        <!-- PANEL DESPLEGABLE CON TODAS LAS CONSULTAS DEL ROL -->
+        <div v-if="mostrarCatalogo" class="sia-catalogo-panel" role="region" aria-label="Catálogo de consultas del rol">
+          <div class="sia-catalogo-panel__head">
+            <strong>Consultas disponibles para {{ rolActivo }} ({{ totalCatalogo }})</strong>
+            <button type="button" @click="mostrarCatalogo = false">Cerrar</button>
+          </div>
+          <div v-for="(grp, gi) in catalogoParaMostrar" :key="gi" class="sia-catalogo-grupo">
+            <small>{{ grp.categoria }}</small>
+            <div class="sia-catalogo-lista">
+              <button
+                v-for="(q, qi) in grp.preguntas"
+                :key="qi"
+                type="button"
+                class="sia-catalogo-chip"
+                @click="seleccionarDeCatalogo(q)"
+              >{{ q }}</button>
+            </div>
+          </div>
+        </div>
+
         <!-- ÁREA DE MENSAJES -->
         <div class="sia-ventana__mensajes" ref="contenedorMensajes" role="region" aria-label="Historial de conversación" tabindex="0">
 
@@ -204,6 +238,12 @@
                 class="sia-sugerencia"
                 @click="usarSugerencia(sug)"
               >{{ sug }}</button>
+              <button
+                v-if="totalCatalogo > sugerencias.length"
+                type="button"
+                class="sia-sugerencia sia-sugerencia--mas"
+                @click="mostrarCatalogo = true"
+              >📚 Ver todas las consultas de mi rol ({{ totalCatalogo }})</button>
             </div>
           </div>
 
@@ -388,10 +428,45 @@ const fabRef = ref(null)
 /* Token reactivo y usuario */
 const rawToken = ref(localStorage.getItem('sigta_token') || '')
 const rawUsuario = ref(localStorage.getItem('sigta_usuario') || '')
+const mostrarCatalogo = ref(false)
+const catalogoRemoto = ref({ rol: '', categorias: [] })
+
+async function cargarCatalogoSugerencias() {
+  const tk = rawToken.value || localStorage.getItem('sigta_token') || ''
+  if (!tk) return
+  try {
+    const res = await fetch('/api/asistente/sugerencias/', {
+      headers: { Authorization: `Token ${tk}` },
+    })
+    if (res.ok) {
+      const data = await res.json()
+      if (Array.isArray(data.categorias)) {
+        catalogoRemoto.value = { rol: data.rol || '', categorias: data.categorias }
+      }
+    }
+  } catch {}
+}
+
+function toggleCatalogo() {
+  mostrarCatalogo.value = !mostrarCatalogo.value
+  if (mostrarCatalogo.value && catalogoRemoto.value.categorias.length === 0) {
+    cargarCatalogoSugerencias()
+  }
+}
+
+function seleccionarDeCatalogo(pregunta) {
+  mostrarCatalogo.value = false
+  usarSugerencia(pregunta)
+}
 
 function actualizarSesion() {
+  const prev = rawToken.value
   rawToken.value = localStorage.getItem('sigta_token') || ''
   rawUsuario.value = localStorage.getItem('sigta_usuario') || ''
+  if (rawToken.value && rawToken.value !== prev) {
+    catalogoRemoto.value = { rol: '', categorias: [] }
+    cargarCatalogoSugerencias()
+  }
 }
 
 watch(() => route.path, () => {
@@ -401,6 +476,7 @@ watch(() => route.path, () => {
 let timer = null
 onMounted(() => {
   actualizarSesion()
+  cargarCatalogoSugerencias()
   window.addEventListener('storage', actualizarSesion)
   timer = setInterval(actualizarSesion, 1000)
 })
@@ -506,7 +582,22 @@ const mensajeBienvenida = computed(() => {
 /* ============================================================
    SUGERENCIAS RÁPIDAS DINÁMICAS POR ROL
 ============================================================ */
+const catalogoParaMostrar = computed(() => {
+  if (catalogoRemoto.value.categorias.length > 0 && (!catalogoRemoto.value.rol || catalogoRemoto.value.rol === rolActivo.value)) {
+    return catalogoRemoto.value.categorias
+  }
+  return [{ categoria: 'Consultas rápidas', preguntas: sugerencias.value }]
+})
+
+const totalCatalogo = computed(() =>
+  catalogoParaMostrar.value.reduce((acc, g) => acc + (g.preguntas?.length || 0), 0)
+)
+
 const sugerencias = computed(() => {
+  if (catalogoRemoto.value.categorias.length > 0 && (!catalogoRemoto.value.rol || catalogoRemoto.value.rol === rolActivo.value)) {
+    const todas = catalogoRemoto.value.categorias.flatMap((g) => g.preguntas || [])
+    if (todas.length > 0) return todas.slice(0, 8)
+  }
   const rol = rolActivo.value
   switch (rol) {
     case 'AUXILIAR_SERVICIOS_GENERALES':
@@ -607,7 +698,10 @@ function formatearTexto(texto) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+    .replace(/^###\s+(.+)$/gm, '<div class="sia-md-h">$1</div>')
+    .replace(/`([^`\n]+?)`/g, '<code class="sia-md-code">$1</code>')
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*\n]+?)\*/g, '<em>$1</em>')
     .replace(/\n/g, '<br>')
 }
 
@@ -1756,9 +1850,15 @@ async function continuarCreacion(texto) {
   if (!borrador) return ''
   const valor = texto.trim()
   const normal = normalizarCreacion(valor)
-  if (/^(cancelar|cancela|olvidalo|no crear)\b/i.test(valor)) {
+    .replace(/[¿?¡!,.;:]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (
+    /^(?:cancelar|cancela|olvidalo|no\s+(?:crear|quiero|deseo)|no\s+era\s+eso)\b/.test(normal)
+    || /\b(?:te\s+confundiste|me\s+confundiste|te\s+equivocaste|pregunte\s+otra\s+cosa)\b/.test(normal)
+  ) {
     borradorCreacion = null
-    return agregarRespuestaLocal('Creación cancelada. No se registró ninguna solicitud.')
+    return agregarRespuestaLocal('Perdón, interpreté mal tu mensaje. No iniciaré ni registraré una solicitud. Cuéntame qué querías consultar.')
   }
   if (borrador.paso === -1) {
     if (/mantenimiento|aire|puerta|electricidad|infraestructura|bano|luz|fuga/.test(normal)) {
@@ -2331,6 +2431,88 @@ async function consultarServidor(texto, { voz = false, alFrase = null } = {}) {
   background: #DDE9F5;
   border-color: #123A6B;
   transform: translateX(3px);
+}
+
+.sia-sugerencia--mas {
+  background: #EDF4FB;
+  border-style: dashed;
+  font-weight: 700;
+}
+
+.sia-catalogo-panel {
+  max-height: 290px;
+  overflow-y: auto;
+  padding: 12px 14px;
+  background: #F4F8FC;
+  border-bottom: 1px solid #D7E3EF;
+}
+
+.sia-catalogo-panel__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  color: #0C2A4F;
+}
+
+.sia-catalogo-panel__head button {
+  border: 0;
+  background: transparent;
+  color: #123A6B;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sia-catalogo-grupo {
+  margin-bottom: 10px;
+}
+
+.sia-catalogo-grupo small {
+  display: block;
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  color: #4A6582;
+  margin-bottom: 5px;
+}
+
+.sia-catalogo-lista {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.sia-catalogo-chip {
+  background: #FFFFFF;
+  border: 1px solid #C9D8E8;
+  border-radius: 12px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  color: #0C2A4F;
+  cursor: pointer;
+  text-align: left;
+}
+
+.sia-catalogo-chip:hover {
+  background: #DDE9F5;
+  border-color: #123A6B;
+}
+
+.sia-mensaje__texto :deep(.sia-md-code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  background: rgba(12, 42, 79, 0.08);
+  color: #0C2A4F;
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+
+.sia-mensaje__texto :deep(.sia-md-h) {
+  font-weight: 800;
+  font-size: 13.5px;
+  color: #0C2A4F;
+  margin: 4px 0 2px;
 }
 
 /* ---- Burbujas de Chat ---- */

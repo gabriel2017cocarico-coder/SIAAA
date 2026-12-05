@@ -99,3 +99,41 @@ class BiometriaFacialTests(TestCase):
         self.assertEqual(r_login2.status_code, 200)
         self.assertNotIn("requires_2fa", r_login2.data)
         self.assertIn("token", r_login2.data)
+
+    def test_actualizar_rostro_y_registro_otros_roles(self):
+        # Otro rol operativo (ej. DAF) también puede registrar y actualizar una nueva cara
+        daf = User.objects.get(email="daf@emi.edu.bo")
+        c_daf = APIClient()
+        c_daf.force_authenticate(user=daf)
+
+        frames_a = _frames_rostro(_rostro_a)
+        frames_b = _frames_rostro(_rostro_b)
+
+        # Registrar rostro A
+        r_reg1 = c_daf.post("/api/usuarios/face-register/", {"frames": frames_a}, format="json")
+        self.assertEqual(r_reg1.status_code, 200)
+        self.assertTrue(r_reg1.data["face_2fa_enabled"])
+
+        # Actualizar rostro a rostro B (nueva cara)
+        r_reg2 = c_daf.post("/api/usuarios/face-register/", {"frames": frames_b}, format="json")
+        self.assertEqual(r_reg2.status_code, 200)
+        self.assertTrue(r_reg2.data["face_2fa_enabled"])
+
+        # Rostro anterior A ya no autentica; rostro nuevo B sí autentica
+        anon = APIClient()
+        self.assertEqual(
+            anon.post("/api/usuarios/face-login/", {"email": "daf@emi.edu.bo", "frames": frames_a}, format="json").status_code,
+            401,
+        )
+        r_ok = anon.post("/api/usuarios/face-login/", {"email": "daf@emi.edu.bo", "frames": frames_b}, format="json")
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertIn("token", r_ok.data)
+
+        # Opción skip_2fa funciona cuando el usuario elige entrar solo con contraseña
+        r_skip = anon.post(
+            "/api/usuarios/login/",
+            {"email": "daf@emi.edu.bo", "password": "Hola123*", "skip_2fa": True},
+            format="json",
+        )
+        self.assertEqual(r_skip.status_code, 200)
+        self.assertIn("token", r_skip.data)

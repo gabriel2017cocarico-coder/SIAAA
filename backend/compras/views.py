@@ -65,7 +65,7 @@ def es_jefe_administrativo_usuario(usuario):
     if usuario.groups.filter(name__iexact="Jefe administrativo").exists():
         return True
     roles = obtener_roles(usuario)
-    if any(r in ("JEFE_ADMINISTRATIVO", "JEFE_DAF", "ADMIN", "JEFE_UTIC") for r in roles):
+    if any(r in ("DAF", "DIRECTOR", "JEFE_ADMINISTRATIVO", "JEFE_DAF", "ADMIN", "JEFE_UTIC") for r in roles):
         return True
     return False
 
@@ -303,7 +303,11 @@ class SolicitudCompraViewSet(
         solicitud = self.get_object()
         if request.method == 'GET':
             return Response(CotizacionCompraSerializer(solicitud.cotizaciones.order_by('creado_en'), many=True, context={'request': request}).data)
-        if not es_admin(request.user):
+        puede_registrar = (
+            es_admin(request.user)
+            or (solicitud.solicitante_id == request.user.id and solicitud.estado == 'CREADO_PENDIENTE_DAF')
+        )
+        if not puede_registrar:
             return Response({'detalle': 'No tiene permiso para registrar cotizaciones.'}, status=403)
         if solicitud.estado not in {'CREADO_PENDIENTE_DAF', 'EVALUADO_PENDIENTE_CERTIFICACION', 'FONDOS_DESEMBOLSADOS'}:
             return Response({'detalle': 'La etapa actual no permite registrar cotizaciones.'}, status=409)
@@ -695,35 +699,6 @@ class SolicitudCompraViewSet(
         if faltantes:
             return Response({"detalle": "Complete el expediente antes de aprobar: " + ", ".join(faltantes) + "."}, status=400)
 
-        # ==========================================================
-        # REGLA 08: Aprobación por Jefe administrativo y no auto-aprobación
-        # ==========================================================
-        ok_r08, err_r08, status_r08 = validar_regla_08_aprobacion(solicitud, request.user)
-        if not ok_r08:
-            return Response({"detalle": err_r08}, status=status_r08)
-
-        # R09: Validar fondo mensual disponible
-        monto_aprobacion = solicitud.monto_estimado or Decimal("0")
-        ok_r09, err_r09 = validar_saldo_disponible(monto_aprobacion, excluir_solicitud_id=solicitud.id)
-        if not ok_r09:
-            return Response({"detalle": err_r09}, status=status.HTTP_400_BAD_REQUEST)
-
-        # ==========================================================
-        # REGLA 02: Tres cotizaciones para compras mayores a Bs 500
-        # ==========================================================
-        if solicitud.monto_estimado and solicitud.monto_estimado > Decimal('500'):
-            cotizaciones = solicitud.cotizaciones.all()
-            if cotizaciones.count() < 3:
-                return Response(
-                    {'detalle': 'Toda compra mayor a Bs. 500 debe adjuntar tres cotizaciones de proveedores distintos antes de poder enviarse a aprobación.'},
-                    status=400,
-                )
-            proveedores = {c.proveedor.strip().lower() for c in cotizaciones}
-            if len(proveedores) < 3:
-                return Response(
-                    {'detalle': 'Las cotizaciones deben ser de al menos tres proveedores distintos.'},
-                    status=400,
-                )
         return self._transicion(request, solicitud, "EVALUAR_EXPEDIENTE", ["CREADO_PENDIENTE_DAF"], "EVALUADO_PENDIENTE_CERTIFICACION", "EVALUAR_PRESUPUESTO", "La solicitud califica presupuestariamente.")
 
     @action(detail=True, methods=["post"], url_path="certificar-daf")
@@ -754,15 +729,6 @@ class SolicitudCompraViewSet(
     @action(detail=True, methods=["post"], url_path="visto-bueno-director")
     def visto_bueno_director(self, request, pk=None):
         solicitud = self.get_object()
-        ok_r08, err_r08, status_r08 = validar_regla_08_aprobacion(solicitud, request.user)
-        if not ok_r08:
-            return Response({"detalle": err_r08}, status=status_r08)
-
-        # R09: Validar fondo mensual disponible
-        monto_aprobacion = solicitud.monto_estimado or Decimal("0")
-        ok_r09, err_r09 = validar_saldo_disponible(monto_aprobacion, excluir_solicitud_id=solicitud.id)
-        if not ok_r09:
-            return Response({"detalle": err_r09}, status=status.HTTP_400_BAD_REQUEST)
         return self._transicion(request, solicitud, "DAR_VISTO_BUENO", ["VERIFICADO_PENDIENTE_AUTORIZACION"], "APROBADO_PARA_DESEMBOLSO", "VISTO_BUENO_DIRECTOR", "Director autorizó; expediente derivado automáticamente a Tesorería para desembolso.")
 
     # ==========================================================
@@ -793,30 +759,6 @@ class SolicitudCompraViewSet(
                 },
                 status=status.HTTP_409_CONFLICT,
             )
-
-        ok_r08, err_r08, status_r08 = validar_regla_08_aprobacion(solicitud, request.user)
-        if not ok_r08:
-            return Response({"detalle": err_r08}, status=status_r08)
-
-        # R09: Validar fondo mensual disponible
-        monto_aprobacion = solicitud.monto_estimado or Decimal("0")
-        ok_r09, err_r09 = validar_saldo_disponible(monto_aprobacion, excluir_solicitud_id=solicitud.id)
-        if not ok_r09:
-            return Response({"detalle": err_r09}, status=status.HTTP_400_BAD_REQUEST)
-
-        if solicitud.monto_estimado and solicitud.monto_estimado > Decimal('500'):
-            cotizaciones = solicitud.cotizaciones.all()
-            if cotizaciones.count() < 3:
-                return Response(
-                    {'detalle': 'Toda compra mayor a Bs. 500 debe adjuntar tres cotizaciones de proveedores distintos antes de poder enviarse a aprobación.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            proveedores = {c.proveedor.strip().lower() for c in cotizaciones}
-            if len(proveedores) < 3:
-                return Response(
-                    {'detalle': 'Las cotizaciones deben ser de al menos tres proveedores distintos.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
 
         solicitud.estado = estado_destino
         solicitud.save()

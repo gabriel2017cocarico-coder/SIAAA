@@ -148,9 +148,6 @@
           </label>
           <label class="campo">Costo estimado (Bs.)
             <input v-monto inputmode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" v-model="formComponente.costo_estimado" type="text" min="0" step="0.01">
-            <small v-if="Number(formComponente.costo_estimado) > 100" style="color: #e53e3e; font-weight: 600; margin-top: 4px; display: block;">
-              ⚠️ Excede el límite de Caja Chica (máximo Bs. 100)
-            </small>
           </label>
           <a v-if="ordenAbierta?.informe_compra" :href="ordenAbierta.informe_compra" target="_blank">Ver informe de requerimiento generado</a>
           <label class="campo">Cotización / proforma
@@ -222,7 +219,7 @@
             <span>{{ ticketActivo.observaciones_usuario || 'El solicitante reportó que el problema no fue resuelto.' }}</span>
           </div>
 
-          <template v-if="!ticketActivo.solucion">
+          <template v-if="!ticketActivo.solucion || modoReintervencion">
             <label class="campo">Detalles de la reparación o instalación realizada
               <textarea v-model="formIntervencion.solucion" rows="5" placeholder="Acciones correctivas aplicadas sobre el equipo"></textarea>
             </label>
@@ -236,13 +233,16 @@
               <input type="file" accept="application/pdf,image/*" @change="formIntervencion.archivo=$event.target.files?.[0]||null">
             </label>
             <div class="actions">
-              <button @click="ticketActivo=null">Cancelar</button>
+              <button @click="modoReintervencion ? (modoReintervencion=false) : (ticketActivo=null)">Cancelar</button>
               <button class="primary" :disabled="procesando || !formIntervencion.solucion.trim()" @click="registrarIntervencion">Guardar reparación</button>
             </div>
           </template>
 
           <template v-else>
             <p class="copy"><b>Reparación registrada:</b> {{ ticketActivo.solucion }}</p>
+            <div v-if="Number(ticketActivo.rework_count) > 0" class="actions" style="justify-content:flex-start;margin-bottom:10px">
+              <button type="button" @click="formIntervencion.solucion = ticketActivo.solucion || ''; formIntervencion.acciones_realizadas = ticketActivo.acciones_realizadas || ''; formIntervencion.componentes_utilizados = ticketActivo.componentes_utilizados || ''; modoReintervencion = true">Registrar nueva reparación</button>
+            </div>
             <label class="campo">Resultados de las pruebas técnicas
               <textarea v-model="formPruebas.resultado_pruebas" rows="4" placeholder="Pruebas efectuadas y comportamiento del equipo"></textarea>
             </label>
@@ -346,6 +346,7 @@ const notificacionesPendientes = ref(0)
 const cargando = ref(false)
 const procesando = ref(false)
 const ticketActivo = ref(null)
+const modoReintervencion = ref(false)
 const ordenAbierta = ref(null)
 const modoComponente = ref(false)
 const ticketDetalle = ref(null)
@@ -651,10 +652,6 @@ function datosRequerimiento() {
 }
 
 async function guardarBorrador() {
-  if (Number(formComponente.costo_estimado) > 100) {
-    mostrarMensaje('Límite de Caja Chica excedido', 'El monto estimado (Bs. ' + formComponente.costo_estimado + ') no puede ser mayor a 100 Bs. Excede el límite de Caja Chica (Regla 01).', 'error')
-    return
-  }
   try {
     await postAccion(ordenAbierta.value, 'guardar-borrador-requerimiento', datosRequerimiento(), true)
     mostrarMensaje('Borrador guardado', 'Puede salir y continuar después desde Trabajos en curso.')
@@ -662,10 +659,6 @@ async function guardarBorrador() {
 }
 
 async function enviarRequerimiento() {
-  if (Number(formComponente.costo_estimado) > 100) {
-    mostrarMensaje('Límite de Caja Chica excedido', 'El monto estimado (Bs. ' + formComponente.costo_estimado + ') no puede ser mayor a 100 Bs. Excede el límite de Caja Chica (Regla 01). Debe canalizarse mediante el proceso formal de adquisiciones mayores.', 'error')
-    return
-  }
   try {
     await postAccion(ordenAbierta.value, 'solicitar-requerimiento-componente', datosRequerimiento(), true)
     cerrarOrden()
@@ -680,6 +673,7 @@ async function enviarRequerimiento() {
 
 function abrirTrabajo(t) {
   ticketActivo.value = t
+  modoReintervencion.value = false
   formIntervencion.solucion = ''
   formPruebas.resultado_pruebas = ''
   formPruebas.informe_tecnico = ''
@@ -693,6 +687,7 @@ async function registrarIntervencion() {
     datos.append('componentes_utilizados', formIntervencion.componentes_utilizados.trim())
     if (formIntervencion.archivo) datos.append('evidencia_intervencion', formIntervencion.archivo)
     await postAccion(ticketActivo.value, 'registrar-intervencion', datos, true)
+    modoReintervencion.value = false
     vista.value = 'informes'
   } catch (e) { mostrarMensaje('No se pudo completar la acción', String(e.message), 'error') }
 }

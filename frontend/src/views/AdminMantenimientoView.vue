@@ -1742,12 +1742,42 @@
               <div>
 
                 <h3>
+                  Esperando conformidad del solicitante
+                </h3>
+
+                <p>
+                  El informe técnico fue registrado. El solicitante debe verificar el funcionamiento y registrar su conformidad antes de elaborar y elevar el informe final a Dirección.
+                </p>
+
+              </div>
+
+            </div>
+
+          </div>
+
+          <div
+            v-else-if="
+              estadoActual === 'CONFORMIDAD_INFORMADA'
+              && requerimientoSeleccionado?.informe_elevado_en
+              && !requerimientoSeleccionado?.informe_recibido_director_en
+            "
+            class="action-card"
+          >
+
+            <div class="action-heading">
+
+              <span class="step-circle">
+                8
+              </span>
+
+              <div>
+
+                <h3>
                   Finalizar requerimiento de mantenimiento
                 </h3>
 
                 <p>
-                  El trabajo y el informe fueron registrados.
-                  El requerimiento puede finalizarse.
+                  El informe final fue validado y elevado a Dirección. Registre la recepción final para concluir el requerimiento.
                 </p>
 
               </div>
@@ -1767,6 +1797,35 @@
                   : 'Finalizar requerimiento de mantenimiento'
               }}
             </button>
+
+          </div>
+
+          <div
+            v-else-if="
+              estadoActual === 'CONFORMIDAD_INFORMADA'
+            "
+            class="action-card"
+          >
+
+            <div class="action-heading">
+
+              <span class="step-circle">
+                8
+              </span>
+
+              <div>
+
+                <h3>
+                  Conformidad registrada — pendiente de informe final
+                </h3>
+
+                <p>
+                  El solicitante confirmó el funcionamiento. El Jefe de Servicios Generales debe elaborar y elevar el informe final antes del cierre por Dirección.
+                </p>
+
+              </div>
+
+            </div>
 
           </div>
 

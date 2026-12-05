@@ -195,15 +195,33 @@ onMounted(async () => {
   const token = localStorage.getItem('sigta_token')
   if (!token) return
   try {
-    const [respuesta,respuestaNotificaciones] = await Promise.all([fetch('/api/soporte/tickets/?propias=1', {
-      headers: { Authorization: `Token ${token}`, Accept: 'application/json' },
-    }),fetch('/api/soporte/notificaciones/',{headers:{Authorization:`Token ${token}`,Accept:'application/json'}})])
-    if (!respuesta.ok) return
-    const datos = await respuesta.json()
-    const tickets = Array.isArray(datos) ? datos : (datos.results || [])
-    verificacionesPendientes.value = tickets.filter(
-      ticket => ticket.estado_codigo === 'PENDIENTE_CONFORMIDAD'
-    ).length
+    const [respuesta, respuestaMant, respuestaNotificaciones] = await Promise.all([
+      fetch('/api/soporte/tickets/?propias=1', {
+        headers: { Authorization: `Token ${token}`, Accept: 'application/json' },
+      }),
+      fetch('/api/mantenimiento/requerimientos/?propias=1', {
+        headers: { Authorization: `Token ${token}`, Accept: 'application/json' },
+      }),
+      fetch('/api/soporte/notificaciones/', {
+        headers: { Authorization: `Token ${token}`, Accept: 'application/json' },
+      }),
+    ])
+    let totalVerif = 0
+    if (respuesta.ok) {
+      const datos = await respuesta.json()
+      const tickets = Array.isArray(datos) ? datos : (datos.results || [])
+      totalVerif += tickets.filter(
+        ticket => ticket.estado_codigo === 'PENDIENTE_CONFORMIDAD'
+      ).length
+    }
+    if (respuestaMant.ok) {
+      const datosMant = await respuestaMant.json()
+      const reqs = Array.isArray(datosMant) ? datosMant : (datosMant.results || [])
+      totalVerif += reqs.filter(
+        req => req.estado_codigo === 'INFORME_REGISTRADO'
+      ).length
+    }
+    verificacionesPendientes.value = totalVerif
     if(respuestaNotificaciones.ok){const datosNotificaciones=await respuestaNotificaciones.json();const lista=Array.isArray(datosNotificaciones)?datosNotificaciones:datosNotificaciones.results||[];notificacionesPendientes.value=lista.filter(item=>!item.leida).length}
   } catch (error) {
     console.error('No se pudo cargar el contador de verificaciones:', error)

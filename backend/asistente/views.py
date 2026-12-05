@@ -37,24 +37,21 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework import status
 
 import json
-
 import logging
-
 import re
+import unicodedata
 
 from difflib import get_close_matches
 
-
-
 from django.http import HttpResponse, StreamingHttpResponse
 
-
-
 from . import voz
-
+from .consultas import ConsultasConversacionales
+from .consultas_roles import CATALOGO_SUGERENCIAS_POR_ROL
 from .contexto import obtener_contexto
 
 from .roles import (
+    PERFILES_ROL,
     es_solo_superuser_tecnico,
     obtener_roles_efectivos_ordenados,
     resumen_capacidades_rol,
@@ -62,8 +59,6 @@ from .roles import (
 )
 
 from .servicios import INSTRUCCION_IDENTIDAD, consultar_ollama, consultar_ollama_stream
-
-from .consultas import ConsultasConversacionales
 
 from auditoria.utils import registrar_bitacora
 
@@ -82,6 +77,35 @@ from auditoria.utils import registrar_bitacora
 MAX_PANTALLA = 1500
 
 logger = logging.getLogger(__name__)
+
+
+def _normalizar_busqueda(texto):
+    sin_tildes = unicodedata.normalize("NFD", str(texto or "").casefold())
+    return re.sub(r"\s+", " ", "".join(c for c in sin_tildes if not unicodedata.combining(c))).strip()
+
+
+def _perfil_rol_mencionado(texto):
+    consulta = _normalizar_busqueda(texto)
+    for codigo, perfil in PERFILES_ROL.items():
+        nombres = (
+            perfil["nombre"].split(" (", 1)[0].strip(),
+            codigo.replace("_", " "),
+        )
+        if any(
+            re.search(rf"\b{re.escape(_normalizar_busqueda(nombre))}\b", consulta)
+            for nombre in nombres
+        ):
+            return perfil
+    return None
+
+
+def _respuesta_capacidades_rol(perfil):
+    capacidades = "\n".join(f"• {capacidad}" for capacidad in perfil["puede_hacer"])
+    limites = "\n".join(f"• {limite}" for limite in perfil["no_puede_hacer"])
+    return (
+        f"Claro. Como Tati, puedo apoyar al rol de {perfil['nombre']} con:\n{capacidades}\n\n"
+        f"Mis límites son:\n{limites}\n\n¿Quieres que te explique alguna de estas tareas?"
+    )
 
 
 
@@ -174,12 +198,22 @@ class ChatAsistenteView(APIView):
 
 
         texto = mensaje.casefold().translate(str.maketrans("áéíóú", "aeiou"))
+        texto_pregunta = re.sub(r"^[\s¿¡]+", "", texto)
+        texto_pregunta = re.sub(
+            r"^(?:(?:oye|y|pero|entonces|disculpa|tati|por favor|porfa|dime|muestrame|listame|indica\w*)[,\s]+)+",
+            "",
+            texto_pregunta,
+        )
+        texto_pregunta = re.sub(r"^[\s¿¡]+", "", texto_pregunta)
         roles_usuario = obtener_roles_efectivos_ordenados(request.user)
 
         # ----------------------------------------------------------
         # Bloqueo explícito de acciones reservadas a firma/aprobación humana (R08/R10)
         # ----------------------------------------------------------
-        es_pregunta_como = bool(re.match(r"^(?:como|cual(?:es)?|que|donde|cuando|por que|quien|explica\w*)\b", texto))
+        es_pregunta_como = bool(re.match(
+            r"^(?:como|cual(?:es)?|que|donde|cuando|por que|quien|explica\w*|tengo|hay|cuant[oa]s?|existen)\b",
+            texto_pregunta,
+        ))
         pide_accion_prohibida = not es_pregunta_como and bool(re.search(
             r"\b(?:aprueba\w*|aprobar|autoriz\w*|certific\w*|desembols\w*|pagar|paga\b|firm\w*|cierra|cerrar|rechaz\w*|anul\w*|dame visto bueno|dar visto bueno|autoaprob\w*)\b"
             r".{0,45}\b(?:compra|solicitud|expediente|ticket|orden|requerimiento|presupuesto|fondos|acta|cmp-|sop-|mto-|mnt-)\b",
@@ -203,11 +237,28 @@ class ChatAsistenteView(APIView):
                 "origen": "rbac",
             }, status=status.HTTP_200_OK)
 
+        perfil_mencionado = _perfil_rol_mencionado(texto_pregunta) if es_pregunta_como else None
+        pregunta_sobre_capacidades = (
+            (
+                re.search(r"\b(?:puede|puedes|puedo|ayuda|ayudas|apoya|apoyas|funciones|alcance)\b", texto_pregunta)
+                and re.search(r"\b(?:hacer|ayudar|apoyar|funciones|rol)\b", texto_pregunta)
+            )
+            or bool(re.search(r"\bque\s+(?:hace|funciones\s+tiene)\b", texto_pregunta))
+        )
+        if perfil_mencionado and pregunta_sobre_capacidades:
+            return Response(
+                {
+                    "respuesta": _respuesta_capacidades_rol(perfil_mencionado),
+                    "origen": "consulta_sia",
+                },
+                status=status.HTTP_200_OK,
+            )
+
         es_creacion = not es_pregunta_como and (
 
             bool(re.search(
 
-                r"\b(?:cre\w*|gener\w*|registr\w*|abr\w*|levant\w*|hac\w*|pedir|pido|solicit\w*|report\w*)\b"
+                r"\b(?:cre\w*|gener\w*|registr\w*|abr\w*|levant\w*|hazme|hagamos|pedir|pido|solicit\w*|report\w*)\b"
 
                 r".{0,40}\b(?:ticket|solicitud|orden|requerimiento|soporte|mantenimiento|falla|averia|problema)\b",
 
@@ -221,7 +272,7 @@ class ChatAsistenteView(APIView):
 
                 "crear solicitud", "creame una solicitud", "registra una solicitud",
 
-                "nueva solicitud", "nuevo ticket",
+                "nueva solicitud", "nuevo ticket", "hacer una solicitud", "hacer solicitud",
 
             ))
 
@@ -325,7 +376,7 @@ class ChatAsistenteView(APIView):
                 payload["accion"] = {"tipo": "NAVEGACION", "ruta": "/usuario/mis-solicitudes"}
             return Response(payload, status=status.HTTP_200_OK)
 
-        es_consulta_general = bool(re.match(r"^(?:como\b(?!\s+llego)|que|cual(?:es)?|por que|explica\w*|cuant[oa]s?)\b", texto))
+        es_consulta_general = bool(re.match(r"^(?:como\b(?!\s+llego)|que|cual(?:es)?|por que|explica\w*|cuant[oa]s?|tengo|hay|existen)\b", texto_pregunta))
 
         intencion_navegar = not es_consulta_general and (
 
@@ -381,6 +432,46 @@ class ChatAsistenteView(APIView):
 
                 destino, respuesta_navegacion = ruta_inicio, "Abriendo tu panel principal."
 
+            elif any(x in texto for x in ("usuarios", "gestion de usuarios")) and rol_principal in ("ADMIN", "SUPERUSER"):
+
+                destino = "/superuser/usuarios"
+                respuesta_navegacion = "Abriendo la gestión de usuarios."
+
+            elif any(x in texto for x in ("auditoria", "bitacora")) and rol_principal in ("ADMIN", "SUPERUSER"):
+
+                destino = "/superuser/auditoria"
+                respuesta_navegacion = "Abriendo la bitácora de auditoría."
+
+            elif any(x in texto for x in ("roles y permisos", "roles", "permisos")) and rol_principal == "SUPERUSER":
+
+                destino = "/superuser/roles-permisos"
+                respuesta_navegacion = "Abriendo roles y permisos."
+
+            elif any(x in texto for x in ("smtp", "correo saliente")) and rol_principal == "SUPERUSER":
+
+                destino = "/superuser/smtp"
+                respuesta_navegacion = "Abriendo la configuración SMTP."
+
+            elif any(x in texto for x in ("preferencias", "parametros globales")) and rol_principal == "SUPERUSER":
+
+                destino = "/superuser/preferencias"
+                respuesta_navegacion = "Abriendo las preferencias del sistema."
+
+            elif any(x in texto for x in ("actividades", "informes de actividades")) and rol_principal in ("ADMIN", "DIRECTOR"):
+
+                destino = "/admin/actividades"
+                respuesta_navegacion = "Abriendo informes y actividades."
+
+            elif any(x in texto for x in ("emitir certificacion", "emitir")) and rol_principal in ("DAF", "JEFE_DAF"):
+
+                destino = "/daf/emitir"
+                respuesta_navegacion = "Abriendo la emisión de certificación DAF."
+
+            elif any(x in texto for x in ("requerimientos de almacen", "stock almacen")) and rol_principal == "ENCARGADO_COMPRAS_ALMACEN":
+
+                destino = "/almacen/requerimientos"
+                respuesta_navegacion = "Abriendo requerimientos en almacén."
+
             elif any(x in texto for x in ("mis solicitudes", "mi solicitudes", "mis tickets", "mi tickets", "mis requerimientos", "mi requerimientos", "historial", "seguimiento")):
 
                 destino = "/usuario/mis-solicitudes" if "SOLICITANTE" in roles else ruta_inicio
@@ -407,6 +498,8 @@ class ChatAsistenteView(APIView):
 
                     "ENCARGADO_COMPRAS_ALMACEN": "/almacen/dashboard",
 
+                    "ADMIN": "/admin/compras", "DIRECTOR": "/admin/compras",
+
                     "SOLICITANTE": "/usuario/compras",
 
                 }.get(rol_principal, ruta_inicio)
@@ -418,6 +511,8 @@ class ChatAsistenteView(APIView):
                 destino = {
 
                     "JEFE_UTIC": "/jefe-utic/dashboard", "ESPECIALISTA": "/especialista/dashboard",
+
+                    "ADMIN": "/admin/soporte", "DIRECTOR": "/admin/soporte",
 
                     "SOLICITANTE": "/usuario/soporte",
 
@@ -432,6 +527,8 @@ class ChatAsistenteView(APIView):
                     "SERVICIOS_GENERALES": "/servicios-generales/dashboard",
 
                     "AUXILIAR_SERVICIOS_GENERALES": "/auxiliar-servicios-generales/dashboard",
+
+                    "ADMIN": "/admin/mantenimiento", "DIRECTOR": "/admin/mantenimiento",
 
                     "SOLICITANTE": "/usuario/mantenimiento",
 
@@ -470,6 +567,17 @@ class ChatAsistenteView(APIView):
             # Si falla la consulta de contexto, continúa sin él
 
             contexto = "Contexto del sistema no disponible en este momento."
+
+        if perfil_mencionado:
+            contexto += (
+                "\n\n=== PERFIL OFICIAL DEL ROL MENCIONADO ===\n"
+                f"Nombre: {perfil_mencionado['nombre']}\n"
+                f"Participación: {perfil_mencionado['participacion']}\n"
+                "Tati puede apoyar con:\n- "
+                + "\n- ".join(perfil_mencionado["puede_hacer"])
+                + "\nLímites:\n- "
+                + "\n- ".join(perfil_mencionado["no_puede_hacer"])
+            )
 
 
 
@@ -690,4 +798,26 @@ class VozTatiView(APIView):
         respuesta["Cache-Control"] = "private, max-age=86400"
 
         return respuesta
+
+
+class SugerenciasAsistenteView(APIView):
+    """Retorna el catálogo oficial de consultas verificadas para el rol activo."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        roles = obtener_roles_efectivos_ordenados(request.user)
+        rol_principal = roles[0] if roles else "SOLICITANTE"
+        categorias = CATALOGO_SUGERENCIAS_POR_ROL.get(
+            rol_principal,
+            CATALOGO_SUGERENCIAS_POR_ROL["SOLICITANTE"],
+        )
+        return Response(
+            {
+                "rol": rol_principal,
+                "roles": roles,
+                "categorias": categorias,
+            },
+            status=status.HTTP_200_OK,
+        )
 

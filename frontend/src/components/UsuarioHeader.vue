@@ -52,6 +52,12 @@
             <dd>{{ perfil.rol_nombre || '—' }}</dd>
           </div>
         </dl>
+
+        <div class="perfil-acciones">
+          <button type="button" class="btn-perfil-completo" @click="irAPerfil">
+            Reconocimiento facial y perfil completo
+          </button>
+        </div>
       </div>
     </section>
   </div>
@@ -68,6 +74,9 @@
   nada (el PATCH de ese endpoint no se usa aqui).
 */
 import { computed, ref, useAttrs } from 'vue'
+import { useRouter } from 'vue-router'
+
+const router = useRouter()
 
 defineOptions({ inheritAttrs: false })
 
@@ -118,6 +127,11 @@ async function abrirPerfil() {
   } finally {
     cargandoPerfil.value = false
   }
+}
+
+function irAPerfil() {
+  panelAbierto.value = false
+  router.push('/usuario/perfil')
 }
 </script>
 
@@ -314,5 +328,29 @@ async function abrirPerfil() {
   color: var(--sigta-texto);
   font-size: 14px;
   word-break: break-word;
+}
+
+.perfil-acciones {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--sigta-borde-suave);
+}
+
+.btn-perfil-completo {
+  width: 100%;
+  min-height: 38px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--sigta-azul);
+  color: #fff;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-perfil-completo:hover {
+  filter: brightness(1.08);
 }
 </style>

@@ -11,7 +11,13 @@ from mantenimiento.models import RequerimientoMantenimiento
 from soporte.models import Ticket
 from usuarios.models import Usuario
 
+from .consultas_roles import despachar_consulta_por_rol
 from .contexto import _resumen_caja_chica
+from .diccionario import (
+    es_consulta_conceptual,
+    limpiar_muletillas_inicio,
+    normalizar_texto_diccionario,
+)
 from .roles import (
     es_solo_superuser_tecnico,
     obtener_roles_efectivos_ordenados,
@@ -333,19 +339,21 @@ class ConsultasConversacionales:
 
     def _responder_por_rol_operativo(self, texto: str):
         """Responde consultas operativas reales según el rol efectivo del usuario."""
-        ahora = timezone.now()
+        texto_norm = normalizar_texto_diccionario(texto)
 
         # 0. Preguntas sobre funciones, participación y límites del rol actual
-        if any(k in texto for k in (
+        if any(k in texto_norm for k in (
             "que puedo hacer", "cuales son mis funciones", "mis funciones",
             "cual es mi rol", "que rol tengo", "que participacion",
             "que puedes hacer por mi", "que no puedes hacer", "mis permisos",
-            "funciones de mi rol", "alcance de mi rol",
+            "funciones de mi rol", "alcance de mi rol", "que hago en sia",
         )):
             return resumen_capacidades_rol(self.usuario)
 
         # 0.1 Saldo mensual de Caja Chica (R09)
-        if any(k in texto for k in ("saldo de caja", "saldo restante", "fondo mensual", "cuanto queda en caja", "presupuesto comprometido")):
+        if any(k in texto for k in ("saldo de caja", "saldo restante", "fondo mensual", "cuanto queda en caja", "presupuesto comprometido")) or (
+            "caja chica" in texto_norm and any(k in texto_norm for k in ("saldo", "fondo", "disponible", "queda", "restante", "cuanto"))
+        ):
             if self.roles_set & {"DAF", "JEFE_DAF", "TESORERIA", "DIRECTOR", "ADMIN", "ENCARGADO_COMPRAS_ALMACEN"}:
                 c = _resumen_caja_chica()
                 return (
@@ -360,173 +368,12 @@ class ConsultasConversacionales:
                 "está habilitada solo para **DAF, Tesorería, Almacén y Dirección**."
             )
 
-        # 1. SUPERUSER técnico (auditoría / usuarios / configuración)
-        if es_solo_superuser_tecnico(self.roles):
-            from auditoria.models import Bitacora, ConfiguracionSMTP, PreferenciaSistema
-            if any(k in texto for k in ("resumen", "auditoria", "seguridad", "bloqueado", "usuarios", "smtp", "sistema", "hoy", "alertas")):
-                bloqueados = Usuario.objects.filter(locked_until__gt=ahora).count()
-                pend_pw = Usuario.objects.filter(must_change_password=True, is_active=True).count()
-                activos = Usuario.objects.filter(is_active=True).count()
-                seg_ev = Bitacora.objects.filter(nivel__in=["SECURITY", "ERROR"]).count()
-                smtp = ConfiguracionSMTP.objects.filter(activo=True).exists()
-                pref = PreferenciaSistema.objects.first()
-                lim = pref.limite_caja_chica if pref else Decimal("1500.00")
-                return (
-                    "🛡️ **Resumen Técnico del Sistema (Superuser):**\n\n"
-                    f"• **Usuarios activos:** {activos} | **Bloqueados:** {bloqueados}\n"
-                    f"• **Pendientes cambio obligatorio de contraseña:** {pend_pw}\n"
-                    f"• **Eventos SECURITY/ERROR en Bitácora:** {seg_ev}\n"
-                    f"• **SMTP activo:** {'Sí' if smtp else 'No (consola desarrollo)'} | **Límite Caja Chica:** Bs. {lim}"
-                )
+        if es_consulta_conceptual(texto_norm):
             return None
 
-        # 2. JEFE_UTIC
-        if "JEFE_UTIC" in self.roles_set:
-            if any(k in texto for k in ("sin asignar", "nuevos", "pendientes de asign")):
-                qs = Ticket.objects.filter(estado__codigo__in=["NUEVO", "BORRADOR"]).order_by("-creado_en")
-                cnt = qs.count()
-                if cnt == 0:
-                    return "📥 **Jefatura UTIC:** No tienes tickets nuevos sin asignar en este momento."
-                ejemplos = [f"• **{t.codigo}**: {t.titulo}" for t in qs[:5]]
-                return f"📥 **Jefatura UTIC:** Hay **{cnt} ticket(s)** nuevos sin asignar:\n\n" + "\n".join(ejemplos)
-
-            if any(k in texto for k in ("carga", "especialistas", "a quien asigno", "disponible")):
-                return self._sugerir_especialista_utic()
-
-            if "sla" in texto or "vencer" in texto or "vencido" in texto:
-                activos = Ticket.objects.exclude(estado__codigo__in=["CERRADO", "CERRADO_SIN_COMPRA", "RECHAZADO", "ANULADO"])
-                venc = activos.filter(sla_fecha_limite__isnull=False, sla_fecha_limite__lt=ahora)
-                prox = activos.filter(sla_fecha_limite__isnull=False, sla_fecha_limite__gte=ahora, sla_fecha_limite__lte=ahora + timedelta(hours=2))
-                return (
-                    "⏱️ **Alertas SLA - Jefatura UTIC (Regla R04):**\n\n"
-                    f"• 🔴 **SLA vencidos:** {venc.count()}\n"
-                    f"• 🟠 **Próximos a vencer (<= 2h):** {prox.count()}"
-                    + ("\n• **Vencidos:** " + ", ".join(venc.values_list("codigo", flat=True)[:5]) if venc.exists() else "")
-                )
-
-            if any(k in texto for k in ("validacion", "cierre", "pendientes de informe", "por cerrar")):
-                pend = Ticket.objects.filter(estado__codigo__in=["PENDIENTE_INFORME_FINAL", "PENDIENTE_CONFORMIDAD"])
-                return f"📑 **Jefatura UTIC:** Hay **{pend.count()} ticket(s)** pendientes de validación de conformidad o informe final para cierre."
-
-        # 3. ESPECIALISTA (Soporte UTIC)
-        if "ESPECIALISTA" in self.roles_set:
-            mis = Ticket.objects.filter(tecnico_asignado=self.usuario).select_related("estado").order_by("-creado_en")
-            if any(k in texto for k in ("por recibir", "asignados por recibir")):
-                rec = mis.filter(estado__codigo="ASIGNADO")
-                if not rec.exists():
-                    return "💻 **Especialista UTIC:** No tienes tickets nuevos por recibir."
-                return f"💻 **Tickets por recibir ({rec.count()}):**\n\n" + "\n".join(f"• **{t.codigo}**: {t.titulo}" for t in rec[:5])
-
-            if any(k in texto for k in ("ejecucion", "diagnostico", "en curso")):
-                cur = mis.filter(estado__codigo__in=["EN_ANALISIS", "EN_DIAGNOSTICO", "EN_EJECUCION"])
-                if not cur.exists():
-                    return "⚙️ **Especialista UTIC:** No tienes tickets en ejecución o diagnóstico activo."
-                return f"⚙️ **Tickets en ejecución ({cur.count()}):**\n\n" + "\n".join(f"• **{t.codigo}**: {t.titulo} ({t.estado.nombre})" for t in cur[:5])
-
-            if any(k in texto for k in ("probar", "informe final", "pruebas")):
-                prob = mis.filter(estado__codigo__in=["EN_VERIFICACION", "PENDIENTE_CONFORMIDAD", "PENDIENTE_INFORME_FINAL"])
-                if not prob.exists():
-                    return "📑 **Especialista UTIC:** No tienes tickets pendientes de pruebas o informe final."
-                return f"📑 **Tickets por probar / informe ({prob.count()}):**\n\n" + "\n".join(f"• **{t.codigo}**: {t.titulo}" for t in prob[:5])
-
-            if any(k in texto for k in ("sla", "tiempos de atencion asignados")):
-                con_sla = mis.exclude(estado__codigo__in=["CERRADO", "CERRADO_SIN_COMPRA", "RECHAZADO", "ANULADO"]).filter(sla_horas__isnull=False)
-                if not con_sla.exists():
-                    return "⏱️ Ninguno de tus tickets asignados activos tiene SLA asignado todavía."
-                return "⏱️ **SLAs de tus tickets asignados:**\n\n" + "\n".join(
-                    f"• **{t.codigo}** ({t.prioridad or 'S/P'}): {t.sla_horas}h" for t in con_sla[:5]
-                )
-
-        # 4. SERVICIOS_GENERALES (Jefe Mantenimiento)
-        if "SERVICIOS_GENERALES" in self.roles_set:
-            if any(k in texto for k in ("clasificar", "derivar")):
-                qs = RequerimientoMantenimiento.objects.filter(estado__codigo__in=["RECIBIDO", "VALIDADO"])
-                return f"📋 **Jefatura Mantenimiento:** Hay **{qs.count()} requerimiento(s)** pendientes de clasificar o derivar."
-            if any(k in texto for k in ("en curso", "infraestructura")):
-                qs = RequerimientoMantenimiento.objects.filter(estado__codigo__in=["DERIVADO", "EN_MANTENIMIENTO", "REVISION_ALMACEN", "EN_ESPERA_COMPRA"])
-                return f"🏗️ **Jefatura Mantenimiento:** Hay **{qs.count()} orden(es)** de mantenimiento en curso."
-            if any(k in texto for k in ("informe", "revision", "revisión")):
-                qs = RequerimientoMantenimiento.objects.filter(estado__codigo__in=["INFORME_REGISTRADO", "CONFORMIDAD_INFORMADA"])
-                return f"📑 **Jefatura Mantenimiento:** Hay **{qs.count()} orden(es)** con informe técnico esperando revisión."
-            if any(k in texto for k in ("compra", "caja chica")):
-                qs = RequerimientoMantenimiento.objects.filter(estado__codigo__in=["REVISION_ALMACEN", "EN_ESPERA_COMPRA"])
-                return f"🛒 **Jefatura Mantenimiento:** Hay **{qs.count()} requerimiento(s)** en revisión de almacén o espera de compra."
-
-        # 5. AUXILIAR_SERVICIOS_GENERALES (Técnico Mantenimiento)
-        if "AUXILIAR_SERVICIOS_GENERALES" in self.roles_set:
-            mis_m = RequerimientoMantenimiento.objects.filter(auxiliar_asignado=self.usuario).select_related("estado")
-            if any(k in texto for k in ("por recibir", "recibir orden")):
-                qs = mis_m.filter(estado__codigo="DERIVADO")
-                return f"🔧 **Auxiliar Mantenimiento:** Tienes **{qs.count()} orden(es)** pendientes por recibir."
-            if any(k in texto for k in ("reparacion", "en reparacion", "en curso")):
-                qs = mis_m.filter(estado__codigo="EN_MANTENIMIENTO", trabajo_realizado="")
-                return f"🛠️ **Auxiliar Mantenimiento:** Tienes **{qs.count()} orden(es)** en reparación activa."
-            if any(k in texto for k in ("probar", "informe", "pruebas")):
-                qs = mis_m.filter(estado__codigo="EN_MANTENIMIENTO").exclude(trabajo_realizado="")
-                return f"✅ **Auxiliar Mantenimiento:** Tienes **{qs.count()} orden(es)** listas para pruebas o informe final."
-            if any(k in texto for k in ("componente", "almacen", "repuesto")):
-                qs = mis_m.filter(estado_compra_componente="PENDIENTE_RECEPCION_TECNICO")
-                return f"📦 **Auxiliar Mantenimiento:** Tienes **{qs.count()} componente(s)** listos en Almacén para recepción."
-
-        # 6. DAF
-        if self.roles_set & {"DAF", "JEFE_DAF"}:
-            if any(k in texto for k in ("certificacion", "evaluacion", "requieren certificacion")):
-                pend_eval = SolicitudCompra.objects.filter(estado="CREADO_PENDIENTE_DAF").count()
-                pend_cert = SolicitudCompra.objects.filter(estado="EVALUADO_PENDIENTE_CERTIFICACION").count()
-                return (
-                    "💰 **Bandeja DAF:**\n\n"
-                    f"• **Por evaluar inicialmente:** {pend_eval}\n"
-                    f"• **Pendientes de certificación presupuestaria:** {pend_cert}"
-                )
-            if any(k in texto for k in ("autorizacion", "preventiva")):
-                pend_aut = SolicitudCompra.objects.filter(estado="VERIFICADO_PENDIENTE_AUTORIZACION").count()
-                return f"✍️ **Bandeja DAF:** Hay **{pend_aut} compra(s)** certificadas esperando autorización de Dirección."
-            if any(k in texto for k in ("superan", "limite de caja")):
-                c = _resumen_caja_chica()
-                mayores = SolicitudCompra.objects.filter(monto_estimado__gt=c["limite_via"]).exclude(estado__in=["CERRADO_ARCHIVADO", "RECHAZADO", "ANULADO"])
-                return f"📊 Hay **{mayores.count()} solicitud(es) activa(s)** que superan el límite configurado de Caja Chica (Bs. {c['limite_via']})."
-
-        # 7. TESORERIA
-        if "TESORERIA" in self.roles_set:
-            if any(k in texto for k in ("pendientes de pago", "por desembolsar", "desembolso", "pagar")):
-                qs = SolicitudCompra.objects.filter(estado="APROBADO_PARA_DESEMBOLSO")
-                return f"🏦 **Tesorería:** Tienes **{qs.count()} solicitud(es)** autorizadas por Dirección pendientes de desembolso."
-            if any(k in texto for k in ("desembolsadas", "recientemente")):
-                qs = SolicitudCompra.objects.filter(estado="FONDOS_DESEMBOLSADOS")
-                return f"💳 **Tesorería:** Hay **{qs.count()} compra(s)** actualmente con fondos desembolsados en curso."
-
-        # 8. ENCARGADO_COMPRAS_ALMACEN
-        if "ENCARGADO_COMPRAS_ALMACEN" in self.roles_set:
-            if any(k in texto for k in ("gestion de adquisicion", "adquisicion", "en gestion")):
-                cnt = SolicitudCompra.objects.filter(estado="FONDOS_DESEMBOLSADOS").count()
-                return f"🛒 **Almacén y Compras:** Hay **{cnt} pedido(s)** con fondos desembolsados en gestión de compra."
-            if any(k in texto for k in ("ingresar", "por ingresar")):
-                cnt = SolicitudCompra.objects.filter(estado="COMPRA_REGISTRADA").count()
-                return f"📥 **Almacén y Compras:** Hay **{cnt} compra(s)** registradas pendientes de ingreso/despacho."
-            if any(k in texto for k in ("entrega", "listos para entrega", "entregar")):
-                cnt = SolicitudCompra.objects.filter(estado__in=["COMPRA_REGISTRADA", "COMPRADO_Y_ENTREGADO"]).count()
-                return f"📦 **Almacén y Compras:** Hay **{cnt} compra(s)** en etapa de entrega o firma de acta."
-
-        # 9. DIRECTOR / ADMIN
-        if self.roles_set & {"DIRECTOR", "ADMIN"}:
-            if any(k in texto for k in ("resumen ejecutivo", "hoy", "estado global", "activos hay")):
-                sop_tot = Ticket.objects.count()
-                sop_act = Ticket.objects.exclude(estado__codigo__in=["CERRADO", "CANCELADO", "RECHAZADO", "CERRADO_SIN_COMPRA"]).count()
-                mnt_tot = RequerimientoMantenimiento.objects.count()
-                mnt_act = RequerimientoMantenimiento.objects.exclude(estado__codigo__in=["FINALIZADO", "CERRADO_SIN_COMPRA", "RECHAZADO", "ANULADO"]).count()
-                cmp_tot = SolicitudCompra.objects.count()
-                pend_vb = SolicitudCompra.objects.filter(estado="VERIFICADO_PENDIENTE_AUTORIZACION").count()
-                return (
-                    "🏛️ **Resumen Ejecutivo del Sistema SIA:**\n\n"
-                    f"• **Soporte UTIC:** {sop_tot} tickets ({sop_act} activos)\n"
-                    f"• **Mantenimiento:** {mnt_tot} requerimientos ({mnt_act} activos)\n"
-                    f"• **Compras:** {cmp_tot} expedientes ({pend_vb} esperando V°B° de Dirección)"
-                )
-            if any(k in texto for k in ("alertas", "sla", "criticas")):
-                act = Ticket.objects.exclude(estado__codigo__in=["CERRADO", "CANCELADO", "RECHAZADO", "CERRADO_SIN_COMPRA"])
-                venc = act.filter(sla_fecha_limite__isnull=False, sla_fecha_limite__lt=ahora).count()
-                crit = act.filter(prioridad__in=["CRITICA", "URGENTE", "ALTA"]).count()
-                return f"🚨 **Alertas Operativas:** {venc} ticket(s) con SLA vencido y {crit} ticket(s) activos de prioridad Alta/Crítica."
+        res_modular = despachar_consulta_por_rol(self.usuario, self.roles, self.roles_set, texto_norm)
+        if res_modular:
+            return res_modular
 
         return None
 
@@ -593,25 +440,26 @@ class ConsultasConversacionales:
         texto = _normalizar(mensaje)
         if not texto:
             return None
+        texto_dict = normalizar_texto_diccionario(mensaje)
 
         resp_rol = self._responder_por_rol_operativo(texto)
         if resp_rol:
             return resp_rol
 
-        busca_compra = any(x in texto for x in ("compra", "compras", "caja chica", "expediente", "cmp-"))
-        busca_ticket = any(x in texto for x in (
+        busca_compra = any(x in texto_dict for x in ("compra", "compras", "caja chica", "expediente", "cmp-"))
+        busca_ticket = any(x in texto_dict for x in (
             "ticket", "soporte", "utic", "incidencia", "reporte", "computadora",
             "impresora", "internet", "wifi", "red", "laptop", "proyector",
         ))
-        busca_mantenimiento = any(x in texto for x in (
+        busca_mantenimiento = any(x in texto_dict for x in (
             "mantenimiento", "orden", "aire", "puerta", "electricidad", "fuga",
             "infraestructura", "reparacion", "arreglo", "grifo", "techo",
         ))
-        busca_solicitud_generica = any(x in texto for x in (
+        busca_solicitud_generica = any(x in texto_dict for x in (
             "solicitud", "requerimiento", "pedido", "caso", "problema",
         )) or (
-            self._es_reciente(texto)
-            and any(x in texto for x in ("mi ", "mis ", "hice", "registre", "cree", "pedi", "solicite", "reporte"))
+            self._es_reciente(texto_dict)
+            and any(x in texto_dict for x in ("mi ", "mis ", "hice", "registre", "cree", "pedi", "solicite", "reporte"))
         )
 
         identificador = self._identificador(mensaje)
@@ -624,8 +472,13 @@ class ConsultasConversacionales:
             _, valor = identificador
             return f"No encontré un registro autorizado para tu rol con el código o número {valor}."
 
+        if es_consulta_conceptual(texto_dict):
+            return None
+
         if es_solo_superuser_tecnico(self.roles):
             return None
+
+        texto = limpiar_muletillas_inicio(texto_dict)
 
         if self._es_urgente(texto):
             urgente = self._obtener_mas_urgente(busca_ticket, busca_mantenimiento)
@@ -721,6 +574,8 @@ class ConsultasConversacionales:
                     objeto,
                     tipo,
                 )
+            if busca_ticket or busca_mantenimiento or busca_solicitud_generica:
+                return "No tienes solicitudes registradas en tu bandeja todavía."
 
         candidatos = []
         if busca_ticket or not busca_mantenimiento:

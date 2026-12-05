@@ -78,7 +78,7 @@ const lista = data => Array.isArray(data) ? data : (data?.results || [])
 
 function bucket(codigo) {
   const e = String(codigo || '').toUpperCase()
-  if (e === 'PENDIENTE_CONFORMIDAD') return 'POR_VALIDAR'
+  if (e === 'PENDIENTE_CONFORMIDAD' || e === 'INFORME_REGISTRADO') return 'POR_VALIDAR'
   if (/ANUL|RECHAZ/.test(e)) return 'CANCELADAS'
   if (/CERRADO|RESUELTO|FINALIZADO/.test(e)) return 'FINALIZADAS'
   if (/BORRADOR|NUEVO|RECIBIDO/.test(e)) return 'PENDIENTES'

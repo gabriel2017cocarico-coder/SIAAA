@@ -327,8 +327,9 @@ function cargarScriptCDN(src) {
     if (existente) {
       if (existente.dataset.cargado === '1') resolve()
       else {
-        existente.addEventListener('load', resolve, { once: true })
-        existente.addEventListener('error', reject, { once: true })
+        const timer = setTimeout(() => reject(new Error('Timeout cargando script')), 4000)
+        existente.addEventListener('load', () => { clearTimeout(timer); resolve() }, { once: true })
+        existente.addEventListener('error', (e) => { clearTimeout(timer); reject(e) }, { once: true })
       }
       return
     }
@@ -336,8 +337,9 @@ function cargarScriptCDN(src) {
     script.src = src
     script.async = true
     script.crossOrigin = 'anonymous'
-    script.onload = () => { script.dataset.cargado = '1'; resolve() }
-    script.onerror = reject
+    const timer = setTimeout(() => reject(new Error('Timeout cargando script')), 4000)
+    script.onload = () => { clearTimeout(timer); script.dataset.cargado = '1'; resolve() }
+    script.onerror = (e) => { clearTimeout(timer); reject(e) }
     document.head.appendChild(script)
   })
 }

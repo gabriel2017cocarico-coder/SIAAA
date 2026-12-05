@@ -1,12 +1,15 @@
 <template>
   <div class="layout">
-    <SolicitanteMenu />
+    <SolicitanteMenu v-if="esSolicitante" />
     <main class="content">
       <header class="topbar">
         <div>
           <h1>Mi perfil</h1>
           <p>Consulte y actualice la información de su cuenta registrada en SIA.</p>
         </div>
+        <button v-if="!esSolicitante" type="button" class="btn-volver-panel" @click="volverAPanel">
+          ← Volver a mi panel
+        </button>
       </header>
 
       <section class="summary">
@@ -160,9 +163,26 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import SolicitanteMenu from '../components/SolicitanteMenu.vue'
 import SistemaNotificacion from '../components/SistemaNotificacion.vue'
 import FaceCaptureModal from '../components/FaceCaptureModal.vue'
+
+const router = useRouter()
+const esSolicitante = computed(() => {
+  try {
+    const u = JSON.parse(localStorage.getItem('sigta_usuario') || '{}')
+    const codigos = (u.roles || []).map((r) => String(r.codigo || r).toUpperCase()).filter(Boolean)
+    return codigos.length === 0 || (codigos.includes('SOLICITANTE') && !codigos.some((c) => c !== 'SOLICITANTE'))
+  } catch {
+    return true
+  }
+})
+
+function volverAPanel() {
+  if (window.history.length > 1) router.back()
+  else router.push('/')
+}
 
 const areas = ref([]), guardando = ref(false), mensaje = ref(''), esError = ref(false)
 const form = reactive({ nombre_completo: '', email: '', area_id: '', rol_nombre: '' })
@@ -337,5 +357,6 @@ form :deep(.notificacion) { grid-column: 1 / -1; margin: 0; }
 .btn-face-update { min-height: 40px; padding: 0 16px; border: 1px solid var(--sigta-borde); border-radius: 8px; background: white; color: var(--sigta-texto); font-size: 14px; font-weight: 600; cursor: pointer; }
 .btn-face-disable { min-height: 40px; padding: 0 16px; border: 1px solid var(--sigta-error, #c53030); border-radius: 8px; background: white; color: var(--sigta-error, #c53030); font-size: 14px; font-weight: 600; cursor: pointer; }
 .btn-face-disable:hover:not(:disabled) { background: var(--sigta-error-fondo, #fde8e8); }
+.btn-volver-panel { min-height: 40px; padding: 0 16px; border: 1px solid var(--sigta-borde); border-radius: 8px; background: white; color: var(--sigta-azul); font-weight: 700; cursor: pointer; }
 @media (max-width: 600px) { .face-section { flex-direction: column; align-items: stretch; } .face-actions { justify-content: stretch; } .face-actions button { flex: 1; } }
 </style>
