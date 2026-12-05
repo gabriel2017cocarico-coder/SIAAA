@@ -83,10 +83,26 @@ class ConsultasConversacionales:
         return self._tickets()
 
     def _mantenimientos_visibles(self):
-        if self.roles_set & {"SERVICIOS_GENERALES", "ADMIN", "DIRECTOR", "ENCARGADO_COMPRAS_ALMACEN"}:
+        # Alineado con mantenimiento.views.get_queryset (QA):
+        # jefe SG/admin/director ven bandeja amplia; auxiliar solo asignados;
+        # almacén solo casos con compra / en espera de compra.
+        if self.roles_set & {"SERVICIOS_GENERALES", "ADMIN", "DIRECTOR"}:
             return RequerimientoMantenimiento.objects.all().select_related("estado", "auxiliar_asignado").order_by("-creado_en")
+        if "ENCARGADO_COMPRAS_ALMACEN" in self.roles_set:
+            return (
+                RequerimientoMantenimiento.objects.filter(
+                    Q(derivado_compra=True)
+                    | (Q(codigo_compra_vinculada__isnull=False) & ~Q(codigo_compra_vinculada=""))
+                    | Q(estado__codigo="EN_ESPERA_COMPRA")
+                    | Q(estado_compra_componente__in=["SOLICITADA", "VIABLE"])
+                )
+                .select_related("estado", "auxiliar_asignado")
+                .order_by("-creado_en")
+            )
         if "AUXILIAR_SERVICIOS_GENERALES" in self.roles_set:
-            return RequerimientoMantenimiento.objects.filter(Q(auxiliar_asignado=self.usuario) | Q(solicitante=self.usuario)).select_related("estado", "auxiliar_asignado").order_by("-creado_en")
+            return RequerimientoMantenimiento.objects.filter(
+                Q(auxiliar_asignado=self.usuario) | Q(solicitante=self.usuario)
+            ).select_related("estado", "auxiliar_asignado").order_by("-creado_en")
         return self._mantenimientos()
 
     @staticmethod
@@ -105,9 +121,50 @@ class ConsultasConversacionales:
         return ("numero", numero.group()) if numero else None
 
     @staticmethod
+    def _item_resultado(tipo, objeto):
+        codigo = getattr(objeto, "codigo", None) or f"{tipo}-{getattr(objeto, 'id', 'desconocido')}"
+        estado_obj = getattr(objeto, "estado", None)
+        if hasattr(objeto, "get_estado_display"):
+            estado = objeto.get_estado_display()
+        else:
+            estado = str(getattr(estado_obj, "nombre", "") or estado_obj or "").strip()
+        fecha = getattr(objeto, "creado_en", None)
+        return {
+            "id": getattr(objeto, "id", None),
+            "codigo": codigo,
+            "identificador": codigo,
+            "descripcion": str(getattr(objeto, "titulo", "") or "").strip(),
+            "estado": estado,
+            "fecha": fecha.isoformat() if fecha else None,
+            "responsable": str(
+                getattr(getattr(objeto, "tecnico_asignado", None), "nombre_completo", "")
+                or getattr(getattr(objeto, "auxiliar_asignado", None), "nombre_completo", "")
+                or ""
+            ).strip() or None,
+        }
+
+    @classmethod
+    def _empaquetar(cls, texto, objeto=None, tipo=None):
+        """Respuesta de chat + colecciones opcionales para AsistenteResultados."""
+        payload = {"respuesta": texto}
+        if objeto is None or tipo is None:
+            return payload
+        item = cls._item_resultado(tipo, objeto)
+        if tipo == "Ticket":
+            payload["tickets"] = [item]
+        else:
+            # Requerimiento y Compra se muestran como tarjetas de solicitud.
+            payload["solicitudes"] = [item]
+        return payload
+
+    @staticmethod
     def _respuesta_detalle(tipo, objeto):
         if tipo == "Compra":
-            return ConsultasConversacionales._preauditoria_compra(objeto)
+            return ConsultasConversacionales._empaquetar(
+                ConsultasConversacionales._preauditoria_compra(objeto),
+                objeto,
+                tipo,
+            )
 
         codigo = getattr(objeto, "codigo", None) or f"{tipo}-{getattr(objeto, 'id', 'desconocido')}"
         titulo = str(getattr(objeto, "titulo", "") or "").strip()
@@ -126,7 +183,7 @@ class ConsultasConversacionales:
         partes.append(f"Estado actual: {estado or 'No disponible'}.")
         if ubicacion:
             partes.append(f"Ubicación: {ubicacion}.")
-        return " ".join(partes)
+        return ConsultasConversacionales._empaquetar(" ".join(partes), objeto, tipo)
 
     @staticmethod
     def _preauditoria_compra(compra: SolicitudCompra) -> str:
@@ -659,7 +716,11 @@ class ConsultasConversacionales:
                 codigo = getattr(objeto, "codigo", f"{tipo}-{objeto.id}")
                 estado = getattr(getattr(objeto, "estado", None), "nombre", "Sin estado")
                 titulo = getattr(objeto, "titulo", "Sin título")
-                return f"El {tipo.lower()} más reciente es {codigo}: {titulo}. Estado: {estado}."
+                return self._empaquetar(
+                    f"El {tipo.lower()} más reciente es {codigo}: {titulo}. Estado: {estado}.",
+                    objeto,
+                    tipo,
+                )
 
         candidatos = []
         if busca_ticket or not busca_mantenimiento:

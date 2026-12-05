@@ -316,7 +316,10 @@ class ChatAsistenteView(APIView):
             logger.exception("No se pudo resolver la consulta conversacional del usuario %s", request.user.pk)
             consulta = None
         if consulta:
-            payload = {"respuesta": consulta, "origen": "consulta_sia"}
+            if isinstance(consulta, dict):
+                payload = {"origen": "consulta_sia", **consulta}
+            else:
+                payload = {"respuesta": consulta, "origen": "consulta_sia"}
             # Si el usuario además pidió que lo lleven a la solicitud o al ticket, disparamos navegación a sus solicitudes
             if re.search(r"\b(?:llev\w*|ir\s+a|entra\w*|abre\w*)\b", texto) and "SOLICITANTE" in roles_usuario:
                 payload["accion"] = {"tipo": "NAVEGACION", "ruta": "/usuario/mis-solicitudes"}

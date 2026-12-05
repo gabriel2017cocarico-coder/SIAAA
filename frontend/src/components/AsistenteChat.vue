@@ -1916,7 +1916,12 @@ async function consultarServidor(texto, { voz = false, alFrase = null } = {}) {
       let porFrases = ''
       const procesarLinea = (linea) => {
         if (!linea.trim()) return
-        const d = JSON.parse(linea)
+        let d
+        try {
+          d = JSON.parse(linea)
+        } catch {
+          return
+        }
         if (d.delta) {
           acumulado += d.delta
           if (!mensajeBot) {
