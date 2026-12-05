@@ -533,3 +533,23 @@ def obtener_codigos_rol_efectivos(usuario):
     )
 
     return list(directos | delegados)
+
+
+# ==========================================================
+# BIOMETRÍA FACIAL (2FA / LOGIN FACIAL OPCIONAL)
+# ==========================================================
+
+class BiometriaFacial(models.Model):
+    usuario = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="biometria_facial",
+    )
+    habilitado = models.BooleanField(default=False)
+    descriptor = models.JSONField(default=list, blank=True)
+    registrado_en = models.DateTimeField(null=True, blank=True)
+    actualizado_en = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        estado = "Activo" if self.habilitado else "Inactivo"
+        return f"Biometría {self.usuario.email} ({estado})"

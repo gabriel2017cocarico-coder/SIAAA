@@ -257,9 +257,12 @@ const colorGuia = computed(() => {
 // ==============================
 
 let lastBlinkTime = 0
+let ultimaCapturaEn = 0
 let blinkDetected = false
 let turnDetected = false
 let faceDetector = null
+let cameraInstance = null
+let camaraActiva = true
 
 
 // ==============================
@@ -267,8 +270,11 @@ let faceDetector = null
 // ==============================
 
 async function iniciarCamara() {
-
+  camaraActiva = true
   try {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Navegador sin soporte de cámara o contexto inseguro.')
+    }
 
     stream = await navigator.mediaDevices.getUserMedia({
       video: {
@@ -279,18 +285,20 @@ async function iniciarCamara() {
       audio: false
     })
 
-    videoRef.value.srcObject = stream
+    if (!camaraActiva || !videoRef.value) {
+      detenerCamara()
+      return
+    }
 
+    videoRef.value.srcObject = stream
     await videoRef.value.play()
 
     iniciando.value = false
     mensaje.value = 'Centre su rostro en el óvalo'
 
-    // Iniciar detección básica con canvas
     iniciarDeteccion()
 
   } catch (err) {
-
     iniciando.value = false
     tieneError.value = true
 
@@ -298,6 +306,8 @@ async function iniciarCamara() {
       mensaje.value = 'Permiso de cámara denegado. Habilítelo en su navegador.'
     } else if (err.name === 'NotFoundError') {
       mensaje.value = 'No se encontró ninguna cámara.'
+    } else if (window.isSecureContext === false) {
+      mensaje.value = 'La cámara requiere HTTPS o localhost.'
     } else {
       mensaje.value = 'Error al acceder a la cámara.'
     }
@@ -311,17 +321,42 @@ async function iniciarCamara() {
 // DETECCIÓN DE ROSTRO
 // ==============================
 
+function cargarScriptCDN(src) {
+  return new Promise((resolve, reject) => {
+    const existente = document.querySelector(`script[src="${src}"]`)
+    if (existente) {
+      if (existente.dataset.cargado === '1') resolve()
+      else {
+        existente.addEventListener('load', resolve, { once: true })
+        existente.addEventListener('error', reject, { once: true })
+      }
+      return
+    }
+    const script = document.createElement('script')
+    script.src = src
+    script.async = true
+    script.crossOrigin = 'anonymous'
+    script.onload = () => { script.dataset.cargado = '1'; resolve() }
+    script.onerror = reject
+    document.head.appendChild(script)
+  })
+}
+
 async function iniciarDeteccion() {
-
-  // Intentar cargar MediaPipe Face Mesh
   try {
+    if (!window.FaceMesh) {
+      await cargarScriptCDN('https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js')
+    }
+    if (!window.Camera) {
+      await cargarScriptCDN('https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js')
+    }
 
-    const { FaceMesh } = await import('@mediapipe/face_mesh')
-    const { Camera } = await import('@mediapipe/camera_utils')
+    if (!camaraActiva || !videoRef.value || !window.FaceMesh || !window.Camera) {
+      throw new Error('MediaPipe no inicializado')
+    }
 
-    faceDetector = new FaceMesh({
-      locateFile: (file) =>
-        `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+    faceDetector = new window.FaceMesh({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
     })
 
     faceDetector.setOptions({
@@ -333,9 +368,9 @@ async function iniciarDeteccion() {
 
     faceDetector.onResults(procesarResultadosMediaPipe)
 
-    const camera = new Camera(videoRef.value, {
+    cameraInstance = new window.Camera(videoRef.value, {
       onFrame: async () => {
-        if (faceDetector && videoRef.value) {
+        if (camaraActiva && faceDetector && videoRef.value) {
           await faceDetector.send({ image: videoRef.value })
         }
       },
@@ -343,12 +378,9 @@ async function iniciarDeteccion() {
       height: 480
     })
 
-    camera.start()
-
+    cameraInstance.start()
   } catch (err) {
-
-    // Fallback: detección básica sin MediaPipe
-    console.warn('MediaPipe no disponible, usando detección básica:', err)
+    console.warn('MediaPipe no disponible, usando detección local en canvas:', err)
     iniciarDeteccionBasica()
   }
 }
@@ -359,6 +391,7 @@ async function iniciarDeteccion() {
 // ==============================
 
 function procesarResultadosMediaPipe(results) {
+  if (!camaraActiva) return
 
   if (!results.multiFaceLandmarks || results.multiFaceLandmarks.length === 0) {
     tieneError.value = true
@@ -376,12 +409,8 @@ function procesarResultadosMediaPipe(results) {
   tieneError.value = false
   const landmarks = results.multiFaceLandmarks[0]
 
-
-  // Verificar centrado del rostro
   const nose = landmarks[1]
-  const centerX = nose.x
-  const centerY = nose.y
-  const isCentered = Math.abs(centerX - 0.5) < 0.15 && Math.abs(centerY - 0.5) < 0.15
+  const isCentered = Math.abs(nose.x - 0.5) < 0.18 && Math.abs(nose.y - 0.5) < 0.18
 
   if (!isCentered) {
     mensaje.value = 'Centre su rostro en el óvalo'
@@ -389,8 +418,6 @@ function procesarResultadosMediaPipe(results) {
     return
   }
 
-
-  // Detectar parpadeo (Eye Aspect Ratio)
   const leftEyeTop = landmarks[159]
   const leftEyeBottom = landmarks[145]
   const earLeft = Math.abs(leftEyeTop.y - leftEyeBottom.y)
@@ -407,8 +434,6 @@ function procesarResultadosMediaPipe(results) {
     return
   }
 
-
-  // Detectar giro de cabeza
   const leftCheek = landmarks[234]
   const rightCheek = landmarks[454]
   const faceTurn = (leftCheek.x + rightCheek.x) / 2
@@ -424,12 +449,12 @@ function procesarResultadosMediaPipe(results) {
     return
   }
 
-
-  // Todas las verificaciones pasadas
   paso.value = 4
 
   if (capturas.value.length < 5) {
-    capturarFrame()
+    if (Date.now() - ultimaCapturaEn >= 350) {
+      capturarFrame()
+    }
     mensaje.value = `Capturado ${capturas.value.length}/5`
   } else {
     mensaje.value = 'Capturas completas. Presione Confirmar.'
@@ -438,33 +463,61 @@ function procesarResultadosMediaPipe(results) {
 
 
 // ==============================
-// DETECCIÓN BÁSICA (FALLBACK)
+// DETECCIÓN BÁSICA (FALLBACK LOCAL)
 // ==============================
 
+function analizarBrilloYDetalle() {
+  if (!videoRef.value || videoRef.value.videoWidth === 0) return { valido: false, motivo: 'Esperando video...' }
+  const c = document.createElement('canvas')
+  c.width = 64
+  c.height = 48
+  const ctx = c.getContext('2d')
+  ctx.drawImage(videoRef.value, 0, 0, 64, 48)
+  const data = ctx.getImageData(14, 6, 36, 36).data
+  let suma = 0
+  let suma2 = 0
+  const n = data.length / 4
+  for (let i = 0; i < data.length; i += 4) {
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
+    suma += lum
+    suma2 += lum * lum
+  }
+  const media = suma / n
+  const varianza = Math.max(0, suma2 / n - media * media)
+  const std = Math.sqrt(varianza)
+  if (media < 20) return { valido: false, motivo: 'Poca iluminación o cámara cubierta.' }
+  if (media > 245) return { valido: false, motivo: 'Demasiada luz de fondo.' }
+  if (std < 10) return { valido: false, motivo: 'No se distingue su rostro frente a la cámara.' }
+  return { valido: true, motivo: '' }
+}
+
 function iniciarDeteccionBasica() {
-
-  // Si MediaPipe no está disponible, usar detección simple por tiempo
-  mensaje.value = 'Centre su rostro y manténgase quieto'
-
+  mensaje.value = 'Centre su rostro y manténgase iluminado'
   let frameCount = 0
 
   function detectar() {
-
-    if (!videoRef.value) return
-
+    if (!camaraActiva || !videoRef.value || capturas.value.length >= 5) return
     frameCount++
 
-    // Capturar cada 30 frames (~1 segundo a 30fps)
-    if (frameCount % 30 === 0 && capturas.value.length < 5) {
-
-      capturarFrame()
-      mensaje.value = `Capturado ${capturas.value.length}/5`
-
-      if (capturas.value.length >= 3) {
-        paso.value = 4
-        mensaje.value = 'Capturas listas. Presione Confirmar.'
+    if (frameCount % 25 === 0) {
+      const check = analizarBrilloYDetalle()
+      if (!check.valido) {
+        tieneError.value = true
+        mensaje.value = check.motivo
       } else {
-        paso.value = Math.min(capturas.value.length + 1, 3)
+        tieneError.value = false
+        capturarFrame()
+        mensaje.value = `Capturado ${capturas.value.length}/5`
+        if (capturas.value.length >= 3) {
+          paso.value = 4
+          if (capturas.value.length >= 5) {
+            mensaje.value = 'Capturas completas. Presione Confirmar.'
+            return
+          }
+          mensaje.value = `Capturas listas (${capturas.value.length}/5). Puede Confirmar.`
+        } else {
+          paso.value = Math.min(capturas.value.length + 1, 3)
+        }
       }
     }
 
@@ -480,9 +533,8 @@ function iniciarDeteccionBasica() {
 // ==============================
 
 function capturarFrame() {
-
   if (capturas.value.length >= 5) return
-  if (!videoRef.value) return
+  if (!videoRef.value || videoRef.value.videoWidth === 0) return
 
   const canvas = document.createElement('canvas')
   canvas.width = videoRef.value.videoWidth || 640
@@ -493,6 +545,7 @@ function capturarFrame() {
 
   const base64 = canvas.toDataURL('image/jpeg', 0.85)
   capturas.value.push(base64)
+  ultimaCapturaEn = Date.now()
 }
 
 
@@ -530,6 +583,12 @@ function cancelar() {
 // ==============================
 
 function detenerCamara() {
+  camaraActiva = false
+
+  if (cameraInstance) {
+    try { cameraInstance.stop?.() } catch {}
+    cameraInstance = null
+  }
 
   if (stream) {
     stream.getTracks().forEach(track => track.stop())
@@ -542,7 +601,7 @@ function detenerCamara() {
   }
 
   if (faceDetector) {
-    faceDetector.close?.()
+    try { faceDetector.close?.() } catch {}
     faceDetector = null
   }
 }

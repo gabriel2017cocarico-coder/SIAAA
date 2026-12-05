@@ -3,6 +3,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth import authenticate, password_validation
+from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
@@ -51,7 +52,14 @@ from .models import (
     RolPermiso,
     DelegacionAprobacion,
     InformeJefatura,
+    BiometriaFacial,
     obtener_codigos_rol_efectivos,
+)
+
+from .facial import (
+    ErrorBiometriaFacial,
+    procesar_registro_facial,
+    verificar_frames_contra_descriptor,
 )
 
 from .serializers import (
@@ -1632,181 +1640,310 @@ def login_view(
 
 
     # ======================================================
-    # LOGIN CORRECTO
+    # LOGIN CORRECTO O DESAFÍO 2FA FACIAL
     # ======================================================
 
     usuario.failed_attempts = 0
-
     usuario.locked_until = None
+    usuario.save(update_fields=["failed_attempts", "locked_until"])
 
-
-    usuario.save(
-        update_fields=[
-            "failed_attempts",
-            "locked_until",
-        ]
-    )
-
-
-    token, _ = (
-        Token.objects
-        .get_or_create(
-            user=usuario
+    skip_2fa = bool(request.data.get("skip_2fa"))
+    biometria = BiometriaFacial.objects.filter(usuario=usuario, habilitado=True).first()
+    if biometria and biometria.descriptor and not skip_2fa:
+        face_token = signing.dumps(
+            {"uid": usuario.id, "purpose": "face_2fa"},
+            salt="sigta-face-2fa",
         )
-    )
+        return Response(
+            {
+                "ok": True,
+                "requires_2fa": True,
+                "face_token": face_token,
+                "usuario": {
+                    "id": usuario.id,
+                    "nombre": usuario.nombre_completo,
+                    "email": usuario.email,
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
 
-    # Un login válido debe entregar una sesión vigente, aunque existiera
-    # un token de un ingreso anterior que ya haya expirado.
-    horas = getattr(settings, 'SESION_TOKEN_HORAS_VALIDEZ', 12)
+    return _construir_respuesta_login(request, usuario)
+
+
+def _registrar_fallo_facial(request, usuario, detalle_bitacora: str):
+    """Incrementa intentos fallidos y bloquea temporalmente si supera el límite."""
+    usuario.failed_attempts += 1
+    bloqueado = False
+    if usuario.failed_attempts >= settings.LOGIN_MAX_INTENTOS_FALLIDOS:
+        usuario.locked_until = timezone.now() + timedelta(minutes=settings.LOGIN_MINUTOS_BLOQUEO)
+        usuario.failed_attempts = 0
+        bloqueado = True
+
+    usuario.save(update_fields=["failed_attempts", "locked_until"])
+    registrar_bitacora(
+        request=request,
+        usuario=usuario,
+        accion="BLOQUEO_AUTOMATICO" if bloqueado else "LOGIN_FACIAL_FALLIDO",
+        modulo="Autenticación",
+        detalle="Cuenta bloqueada temporalmente por intentos faciales fallidos." if bloqueado else detalle_bitacora,
+        nivel="SECURITY",
+    )
+    return bloqueado
+
+
+def _construir_respuesta_login(request, usuario, metodo: str = "contraseña"):
+    """Genera/renueva token de sesión, recopila roles y permisos y registra acceso."""
+    token, _ = Token.objects.get_or_create(user=usuario)
+    horas = getattr(settings, "SESION_TOKEN_HORAS_VALIDEZ", 12)
     if timezone.now() > token.created + timezone.timedelta(hours=horas):
         token.delete()
         token = Token.objects.create(user=usuario)
 
-
-    # ======================================================
-    # ROLES
-    # ======================================================
-
     roles = []
-
-
     asignaciones = (
         UsuarioRol.objects
-        .filter(
-            usuario=usuario,
-            activo=True,
-            rol__activo=True
-        )
-        .select_related(
-            "rol",
-            "area"
-        )
-        .order_by(
-            "rol__nombre"
-        )
+        .filter(usuario=usuario, activo=True, rol__activo=True)
+        .select_related("rol", "area")
+        .order_by("rol__nombre")
     )
-
-
     for asignacion in asignaciones:
+        roles.append({
+            "id": asignacion.id,
+            "rol_id": asignacion.rol.id,
+            "codigo": asignacion.rol.codigo,
+            "rol_codigo": asignacion.rol.codigo,
+            "nombre": asignacion.rol.nombre,
+            "rol_nombre": asignacion.rol.nombre,
+            "es_global": asignacion.rol.es_global,
+            "area_id": asignacion.area.id if asignacion.area else None,
+            "area": asignacion.area.nombre if asignacion.area else None,
+            "area_codigo": asignacion.area.codigo if asignacion.area else None,
+            "area_nombre": asignacion.area.nombre if asignacion.area else None,
+        })
 
-        roles.append(
-            {
-                "id":
-                    asignacion.id,
-
-                "rol_id":
-                    asignacion.rol.id,
-
-                "codigo":
-                    asignacion.rol.codigo,
-
-                "rol_codigo":
-                    asignacion.rol.codigo,
-
-                "nombre":
-                    asignacion.rol.nombre,
-
-                "rol_nombre":
-                    asignacion.rol.nombre,
-
-                "es_global":
-                    asignacion.rol.es_global,
-
-                "area_id": (
-                    asignacion.area.id
-                    if asignacion.area
-                    else None
-                ),
-
-                "area": (
-                    asignacion.area.nombre
-                    if asignacion.area
-                    else None
-                ),
-
-                "area_codigo": (
-                    asignacion.area.codigo
-                    if asignacion.area
-                    else None
-                ),
-
-                "area_nombre": (
-                    asignacion.area.nombre
-                    if asignacion.area
-                    else None
-                ),
-            }
-        )
-
-
-    # ======================================================
-    # PERMISOS
-    # ======================================================
-
-    permisos = obtener_permisos_usuario(
-        usuario
-    )
-
-
-    # ======================================================
-    # BITÁCORA
-    # ======================================================
+    permisos = obtener_permisos_usuario(usuario)
 
     registrar_bitacora(
         request=request,
         usuario=usuario,
-        accion=
-            "LOGIN_CORRECTO",
-        modulo=
-            "Autenticación",
-        detalle=(
-            "Inicio de sesión correcto "
-            f"de {usuario.email}."
-        ),
-        nivel=
-            "INFO",
+        accion="LOGIN_CORRECTO",
+        modulo="Autenticación",
+        detalle=f"Inicio de sesión correcto ({metodo}) de {usuario.email}.",
+        nivel="INFO",
     )
-
-
-    # ======================================================
-    # RESPUESTA
-    # ======================================================
 
     return Response(
         {
-            "ok":
-                True,
-
-            "token":
-                token.key,
-
+            "ok": True,
+            "token": token.key,
             "usuario": {
-
-                "id":
-                    usuario.id,
-
-                "nombre":
-                    usuario.nombre_completo,
-
-                "nombre_completo":
-                    usuario.nombre_completo,
-
-                "email":
-                    usuario.email,
-
-                "must_change_password":
-                    usuario.must_change_password,
-
-                "roles":
-                    roles,
-
-                "permisos":
-                    permisos,
-            }
+                "id": usuario.id,
+                "nombre": usuario.nombre_completo,
+                "nombre_completo": usuario.nombre_completo,
+                "email": usuario.email,
+                "must_change_password": usuario.must_change_password,
+                "roles": roles,
+                "permisos": permisos,
+            },
         },
-        status=
-            status.HTTP_200_OK
+        status=status.HTTP_200_OK,
     )
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def face_status_view(request):
+    """Devuelve si el usuario autenticado tiene 2FA facial activo."""
+    biometria = BiometriaFacial.objects.filter(usuario=request.user).first()
+    activo = bool(biometria and biometria.habilitado and biometria.descriptor)
+    return Response({
+        "ok": True,
+        "face_2fa_enabled": activo,
+        "face_registered_at": biometria.registrado_en.isoformat() if activo and biometria.registrado_en else None,
+    })
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def face_register_view(request):
+    """Registra o actualiza la plantilla biométrica facial del usuario autenticado."""
+    frames = request.data.get("frames", [])
+    try:
+        descriptor = procesar_registro_facial(frames)
+    except ErrorBiometriaFacial as exc:
+        return Response({"ok": False, "mensaje": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    ahora = timezone.now()
+    biometria, _ = BiometriaFacial.objects.get_or_create(usuario=request.user)
+    biometria.descriptor = descriptor
+    biometria.habilitado = True
+    biometria.registrado_en = ahora
+    biometria.save()
+
+    registrar_bitacora(
+        request=request,
+        usuario=request.user,
+        accion="REGISTRO_FACIAL_2FA",
+        modulo="Autenticación",
+        detalle=f"El usuario {request.user.email} registró su biometría facial.",
+        nivel="INFO",
+    )
+
+    return Response({
+        "ok": True,
+        "face_2fa_enabled": True,
+        "face_registered_at": ahora.isoformat(),
+        "mensaje": "Rostro registrado correctamente.",
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(["DELETE"])
+@permission_classes([IsAuthenticated])
+def face_disable_view(request):
+    """Deshabilita y elimina el descriptor facial del usuario autenticado."""
+    biometria = BiometriaFacial.objects.filter(usuario=request.user).first()
+    if biometria:
+        biometria.habilitado = False
+        biometria.descriptor = []
+        biometria.registrado_en = None
+        biometria.save()
+
+    registrar_bitacora(
+        request=request,
+        usuario=request.user,
+        accion="DESACTIVAR_FACIAL_2FA",
+        modulo="Autenticación",
+        detalle=f"El usuario {request.user.email} deshabilitó el 2FA facial.",
+        nivel="INFO",
+    )
+
+    return Response({
+        "ok": True,
+        "face_2fa_enabled": False,
+        "mensaje": "Autenticación facial deshabilitada.",
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def face_verify_view(request):
+    """Completa el segundo factor facial tras validar contraseña."""
+    face_token = str(request.data.get("face_token", "")).strip()
+    frames = request.data.get("frames", [])
+
+    if not face_token:
+        return Response({"ok": False, "mensaje": "Token de verificación facial faltante."}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        datos = signing.loads(face_token, salt="sigta-face-2fa", max_age=300)
+        uid = datos.get("uid")
+        if datos.get("purpose") != "face_2fa" or not uid:
+            raise signing.BadSignature("Propósito inválido")
+    except signing.SignatureExpired:
+        return Response({"ok": False, "mensaje": "La verificación facial expiró. Inicie sesión nuevamente."}, status=status.HTTP_401_UNAUTHORIZED)
+    except signing.BadSignature:
+        return Response({"ok": False, "mensaje": "Token de verificación facial inválido."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    usuario = Usuario.objects.filter(pk=uid).first()
+    if not usuario or not usuario.is_active:
+        return Response({"ok": False, "mensaje": "Cuenta no válida o inhabilitada."}, status=status.HTTP_403_FORBIDDEN)
+
+    if usuario.locked_until and usuario.locked_until > timezone.now():
+        return Response({"ok": False, "mensaje": "La cuenta está temporalmente bloqueada."}, status=status.HTTP_403_FORBIDDEN)
+
+    biometria = BiometriaFacial.objects.filter(usuario=usuario, habilitado=True).first()
+    if not biometria or not biometria.descriptor:
+        return Response({"ok": False, "mensaje": "El usuario no tiene biometría facial configurada."}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        coincide, puntaje = verificar_frames_contra_descriptor(frames, biometria.descriptor)
+    except ErrorBiometriaFacial as exc:
+        return Response({"ok": False, "mensaje": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    if not coincide:
+        bloqueado = _registrar_fallo_facial(
+            request,
+            usuario,
+            f"Verificación facial 2FA fallida (similitud={puntaje}) para {usuario.email}.",
+        )
+        return Response(
+            {
+                "ok": False,
+                "mensaje": (
+                    "La cuenta fue bloqueada temporalmente."
+                    if bloqueado
+                    else "El rostro no coincide con el perfil registrado. Puede reintentar o usar contraseña."
+                ),
+            },
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    usuario.failed_attempts = 0
+    usuario.locked_until = None
+    usuario.save(update_fields=["failed_attempts", "locked_until"])
+    return _construir_respuesta_login(request, usuario, metodo="2FA facial")
+
+
+@api_view(["POST"])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def face_login_view(request):
+    """Inicio de sesión directo mediante correo + verificación facial."""
+    email = str(request.data.get("email", "")).strip().lower()
+    frames = request.data.get("frames", [])
+
+    if not email:
+        return Response({"ok": False, "mensaje": "Ingrese su correo institucional."}, status=status.HTTP_400_BAD_REQUEST)
+
+    usuario = Usuario.objects.filter(email__iexact=email).first()
+    if not usuario:
+        return Response({"ok": False, "mensaje": "No existe una cuenta con ese correo."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    if not usuario.is_active:
+        return Response({"ok": False, "mensaje": "La cuenta se encuentra inhabilitada."}, status=status.HTTP_403_FORBIDDEN)
+
+    if usuario.locked_until and usuario.locked_until > timezone.now():
+        return Response({"ok": False, "mensaje": "La cuenta está temporalmente bloqueada."}, status=status.HTTP_403_FORBIDDEN)
+
+    biometria = BiometriaFacial.objects.filter(usuario=usuario, habilitado=True).first()
+    if not biometria or not biometria.descriptor:
+        return Response(
+            {
+                "ok": False,
+                "mensaje": "Esta cuenta no tiene reconocimiento facial registrado. Ingrese con contraseña y actívelo en Mi perfil.",
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    try:
+        coincide, puntaje = verificar_frames_contra_descriptor(frames, biometria.descriptor)
+    except ErrorBiometriaFacial as exc:
+        return Response({"ok": False, "mensaje": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    if not coincide:
+        bloqueado = _registrar_fallo_facial(
+            request,
+            usuario,
+            f"Inicio de sesión facial fallido (similitud={puntaje}) para {usuario.email}.",
+        )
+        return Response(
+            {
+                "ok": False,
+                "mensaje": (
+                    "La cuenta fue bloqueada temporalmente."
+                    if bloqueado
+                    else "No se pudo verificar su rostro. Intente con mejor iluminación o ingrese con contraseña."
+                ),
+            },
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    usuario.failed_attempts = 0
+    usuario.locked_until = None
+    usuario.save(update_fields=["failed_attempts", "locked_until"])
+    return _construir_respuesta_login(request, usuario, metodo="reconocimiento facial")
 
 
 # ==========================================================

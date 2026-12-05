@@ -66,6 +66,8 @@ estructuradas específicamente según el rol activo del usuario:
 
 import json
 
+import logging
+
 import os
 
 import re
@@ -77,6 +79,8 @@ import threading
 
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 
 
@@ -104,23 +108,24 @@ def _float_env(nombre: str, defecto: float) -> float:
 
 
 
-# Si Ollama no está corriendo, la conexión se rechaza al instante y responde el
+# Si Ollama no está corriendo, la conexión se rechaza al instante (timeout de conexión 3s)
+# y responde el motor experto; los límites de lectura aplican cuando Ollama sí está generando.
 
-# motor experto; el límite solo aplica cuando Ollama sí está generando.
+OLLAMA_TIMEOUT = _float_env("OLLAMA_TIMEOUT", 60.0)
 
-OLLAMA_TIMEOUT = _float_env("OLLAMA_TIMEOUT", 20.0)
+# Por voz el usuario espera: límite amplio para CPU sin cortar la generación a mitad de prompt eval.
 
-# Por voz el usuario espera en silencio: límite más corto antes de usar el respaldo.
-
-OLLAMA_TIMEOUT_VOZ = _float_env("OLLAMA_TIMEOUT_VOZ", 8.0)
+OLLAMA_TIMEOUT_VOZ = _float_env("OLLAMA_TIMEOUT_VOZ", 45.0)
 
 OLLAMA_MAX_TOKENS_VOZ = int(_float_env("OLLAMA_MAX_TOKENS_VOZ", 180))
 
-# Respuesta por partes: segundos máximos esperando la PRIMERA palabra (si no llega, responde el respaldo).
+OLLAMA_MAX_TOKENS = int(_float_env("OLLAMA_MAX_TOKENS", 350))
 
-OLLAMA_TIMEOUT_PRIMER_TOKEN = _float_env("OLLAMA_TIMEOUT_PRIMER_TOKEN", 15.0)
+# Respuesta por partes: segundos máximos esperando la PRIMERA palabra en CPU antes del respaldo.
 
-OLLAMA_TIMEOUT_PRIMER_TOKEN_VOZ = _float_env("OLLAMA_TIMEOUT_PRIMER_TOKEN_VOZ", 15.0)
+OLLAMA_TIMEOUT_PRIMER_TOKEN = _float_env("OLLAMA_TIMEOUT_PRIMER_TOKEN", 60.0)
+
+OLLAMA_TIMEOUT_PRIMER_TOKEN_VOZ = _float_env("OLLAMA_TIMEOUT_PRIMER_TOKEN_VOZ", 50.0)
 
 # Tiempo que Ollama mantiene el modelo en memoria entre preguntas (evita recargarlo).
 
@@ -140,7 +145,29 @@ INSTRUCCION_IDENTIDAD = (
 
     "«qué pena», «un momentico» o «¿qué más?», sin exagerar y siempre con tono profesional. "
 
-    "Tratas al usuario de tú."
+    "Tratas al usuario de tú.\n\n"
+
+    "=== REGLAS OFICIALES SIA (EMI) — NO INVENTES CIFRAS DISTINTAS ===\n"
+
+    "- R01 Caja Chica: gastos menores o iguales a Bs. 100 por fondo rotatorio directo; en el modelo de compras, solicitudes con monto <= Bs. 1500 usan la vía CAJA_CHICA y montos > Bs. 1500 usan la vía FINANZAS.\n"
+
+    "- R02 Cotizaciones: compras mayores a Bs. 500 requieren mínimo 3 cotizaciones válidas.\n"
+
+    "- R03 Prioridad Red/Servidores: incidentes de red, conectividad o servidores reciben prioridad ALTA automática.\n"
+
+    "- R04 SLA oficiales: Crítica máx. 4 h; Alta máx. 4 h (o 24 h hardware); Media máx. 24 h laborables; Baja máx. 72 h laborables.\n"
+
+    "- R05 Flujo ticket: Abierto -> Asignado/En proceso -> Resuelto -> Cerrado.\n"
+
+    "- R06 Reapertura: tickets cerrados solo pueden reabrirse dentro de 7 días calendario.\n"
+
+    "- R07 Carga técnica: máximo 1 ticket activo simultáneo por especialista UTIC.\n"
+
+    "- R08 Aprobación: aprueba DAF/Jefatura; prohibida la autoaprobación.\n"
+
+    "- R09 Fondo mensual caja chica: Bs. 5.000 con control de saldo restante.\n"
+
+    "- R10 Seguridad: RBAC por roles, 2FA facial opcional y bitácora de auditoría."
 
 )
 
@@ -1243,13 +1270,11 @@ def consultar_asistente(prompt: str, prompt_respaldo: str | None = None, voz: bo
 
             "keep_alive": OLLAMA_KEEP_ALIVE,
 
+            "options": {"num_predict": OLLAMA_MAX_TOKENS_VOZ if voz else OLLAMA_MAX_TOKENS},
+
         }
 
-        if voz:
-
-            payload["options"] = {"num_predict": OLLAMA_MAX_TOKENS_VOZ}
-
-        res = requests.post(url, json=payload, timeout=OLLAMA_TIMEOUT_VOZ if voz else OLLAMA_TIMEOUT)
+        res = requests.post(url, json=payload, timeout=(3, OLLAMA_TIMEOUT_VOZ if voz else OLLAMA_TIMEOUT))
 
         if res.status_code == 200:
 
@@ -1257,11 +1282,13 @@ def consultar_asistente(prompt: str, prompt_respaldo: str | None = None, voz: bo
 
             if texto:
 
-                return texto.replace("SIGTA", "SIA").replace("sigta", "sia")
+                return _normalizar_marca(texto)
 
-    except Exception:
+        logger.warning("Ollama devolvió estado %s sin respuesta útil; usando motor experto.", res.status_code)
 
-        pass
+    except Exception as exc:
+
+        logger.warning("Ollama no disponible o agotó tiempo (%s); usando motor experto.", exc)
 
 
 
@@ -1303,11 +1330,9 @@ def consultar_asistente_stream(prompt: str, prompt_respaldo: str | None = None, 
 
         "keep_alive": OLLAMA_KEEP_ALIVE,
 
+        "options": {"num_predict": OLLAMA_MAX_TOKENS_VOZ if voz else OLLAMA_MAX_TOKENS},
+
     }
-
-    if voz:
-
-        payload["options"] = {"num_predict": OLLAMA_MAX_TOKENS_VOZ}
 
 
 
@@ -1365,9 +1390,13 @@ def consultar_asistente_stream(prompt: str, prompt_respaldo: str | None = None, 
 
                         break
 
-    except Exception:
+            else:
 
-        pass  # Ollama apagado, lento o cortado: se completa con lo que haya o con el respaldo
+                logger.warning("Ollama stream devolvió estado %s; usando motor experto.", res.status_code)
+
+    except Exception as exc:
+
+        logger.warning("Ollama stream interrumpido o fuera de tiempo (%s); usando respaldo si no hubo salida.", exc)
 
 
 

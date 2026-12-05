@@ -440,7 +440,8 @@ const rolActivo = computed(() => {
   if (path.startsWith('/tesoreria')) return 'TESORERIA'
   if (path.startsWith('/almacen')) return 'ENCARGADO_COMPRAS_ALMACEN'
   if (path.startsWith('/daf')) return 'DAF'
-  if (path.startsWith('/admin') || path.startsWith('/superuser')) return 'ADMIN'
+  if (path.startsWith('/superuser')) return 'SUPERUSER'
+  if (path.startsWith('/admin')) return 'ADMIN'
   if (path.startsWith('/usuario')) return 'SOLICITANTE'
 
   try {
@@ -490,10 +491,11 @@ const mensajeBienvenida = computed(() => {
       return 'Soy Tati, tu asistente financiera de SIA para la DAF. Te ayudo a revisar certificaciones presupuestarias, autorizaciones de compra y control de fondos.'
     case 'TESORERIA':
       return 'Soy Tati, tu asistente financiera de SIA para Tesorería. Te ayudo a controlar órdenes autorizadas para pago, desembolsos y fondos rotatorios.'
-    case 'ADMIN':
     case 'SUPERUSER':
+      return 'Soy Tati, tu asistente técnica de administración SIA. Te ayudo a revisar alertas de seguridad en bitácora, cuentas bloqueadas, configuración SMTP, roles y permisos.'
+    case 'ADMIN':
     case 'DIRECTOR':
-      return 'Soy Tati, tu asistente ejecutiva y administrativa de SIA. Te brindo una visión integral de operaciones, métricas globales, seguridad y configuración institucional.'
+      return 'Soy Tati, tu asistente ejecutiva y administrativa de SIA. Te brindo una visión integral de operaciones, métricas globales, compras por autorizar y alertas de SLA.'
     case 'SOLICITANTE':
     case 'JEFE_CARRERA':
     default:
@@ -564,25 +566,30 @@ const sugerencias = computed(() => {
         '¿Cómo registro el comprobante de desembolso y pago?',
         '¿Qué documentación de respaldo exige tesorería?',
       ]
-    case 'ADMIN':
     case 'SUPERUSER':
+      return [
+        '¿Qué puedo hacer con mi rol en SIA?',
+        '¿Cuál es el resumen técnico y de seguridad hoy?',
+        '¿Cómo gestiono usuarios, roles o permisos en el sistema?',
+        '¿Cómo configuro el correo SMTP o las preferencias?',
+      ]
+    case 'ADMIN':
     case 'DIRECTOR':
       return [
+        '¿Qué puedo hacer con mi rol en SIA?',
         '¿Cuál es el resumen ejecutivo del sistema hoy?',
-        '¿Cuántos tickets y mantenimientos activos hay en la EMI?',
         '¿Hay alertas de SLA o incidencias críticas pendientes?',
-        '¿Cuál es el estado global de compras y presupuesto?',
-        '¿Cómo gestiono usuarios, roles o permisos en el sistema?',
+        '¿Cuál es el saldo de caja chica?',
       ]
     case 'SOLICITANTE':
     case 'JEFE_CARRERA':
     default:
       return [
+        '¿Qué puedo hacer con mi rol en SIA?',
         '¿Cuántos tickets tengo en proceso de atención?',
         '¿Cuáles de mis solicitudes requieren validación o conformidad?',
         '¿Cuál es el estado general de mis requerimientos?',
-        '¿Cómo reporto una falla técnica de soporte en mi área?',
-        '¿Cómo solicito un trabajo de mantenimiento de infraestructura?',
+        'Quiero crear una solicitud',
       ]
   }
 })
@@ -980,9 +987,40 @@ async function procesarConsulta(texto) {
   estadoVoz.value = 'pensando'
   const turno = ++turnoVoz
 
-  // Órdenes locales (describir pantalla, navegar, repetir…): respuesta instantánea, sin IA.
+  // Órdenes locales (detener, desactivar): tienen prioridad incluso durante la creación guiada.
   const comando = detectarComando(texto)
   if (comando?.tipo === 'detener') { volverAReposo(); return }
+
+  if (borradorCreacion) {
+    if (comando?.tipo === 'desactivar') {
+      borradorCreacion = null
+      const local = ejecutarComando(comando)
+      registrarIntercambio(texto, local.respuesta)
+      if (turno !== turnoVoz) return
+      estadoVoz.value = 'hablando'
+      await hablar(local.respuesta)
+      if (turno === turnoVoz) volverAReposo()
+      return
+    }
+    mensajes.value.push({ rol: 'usuario', texto, hora: horaActual() })
+    await scrollAbajo()
+    const respuestaCreacion = await continuarCreacion(texto)
+    await scrollAbajo()
+    if (turno !== turnoVoz) return
+    let completo = true
+    if (respuestaCreacion) {
+      estadoVoz.value = 'hablando'
+      completo = await hablar(respuestaCreacion)
+    }
+    if (!completo || turno !== turnoVoz) return
+    if (modoLlamada.value) pasarAEscuchar(0)
+    else if (vozActiva.value && borradorCreacion) pasarAEscuchar(10000)
+    else if (vozActiva.value) pasarAEscuchar(7000)
+    else volverAReposo()
+    return
+  }
+
+  // Órdenes locales (describir pantalla, navegar, repetir…): respuesta instantánea, sin IA.
   let seguirEscuchando = true
   let respuesta
   const local = comando ? ejecutarComando(comando) : null
@@ -1641,9 +1679,19 @@ async function enviarMensaje() {
   // --- Flujo de creación conversacional (Víctor Lazo) ---
   if (borradorCreacion) {
     mensajeActual.value = ''
+    textoBaseDictado = ''
+    if (inputRef.value) inputRef.value.style.height = 'auto'
     mensajes.value.push({ rol: 'usuario', texto, hora: horaActual() })
-    await continuarCreacion(texto)
+    const respuestaCreacion = await continuarCreacion(texto)
     await scrollAbajo()
+    if (modoLlamada.value && respuestaCreacion) {
+      limpiarTimers()
+      detenerReconocimiento()
+      const turno = ++turnoVoz
+      estadoVoz.value = 'hablando'
+      const completo = await hablar(respuestaCreacion)
+      if (completo && turno === turnoVoz && modoLlamada.value) pasarAEscuchar(0)
+    }
     return
   }
 
@@ -1686,17 +1734,17 @@ function iniciarCreacion(categoria) {
     datos: { titulo: '', descripcion: '', ubicacion: '', equipo_afectado: '' },
   }
   if (!borradorCreacion.categoria) {
-    agregarRespuestaLocal('¿Es una solicitud de soporte técnico o de mantenimiento?')
-  } else {
-    const tipo = borradorCreacion.categoria === 'SOPORTE' ? 'soporte técnico' : 'mantenimiento'
-    agregarRespuestaLocal(`Perfecto, será de ${tipo}. ¿Qué título breve le ponemos al problema?`)
+    return agregarRespuestaLocal('¿Es una solicitud de soporte técnico o de mantenimiento?')
   }
+  const tipo = borradorCreacion.categoria === 'SOPORTE' ? 'soporte técnico' : 'mantenimiento'
+  return agregarRespuestaLocal(`Perfecto, será de ${tipo}. ¿Qué título breve le ponemos al problema?`)
 }
 
 function agregarRespuestaLocal(texto) {
   mensajes.value.push({ rol: 'bot', texto, hora: horaActual() })
   if (!abierto.value) hayMensajeNuevo.value = true
   scrollAbajo()
+  return texto
 }
 
 function normalizarCreacion(texto) {
@@ -1705,13 +1753,12 @@ function normalizarCreacion(texto) {
 
 async function continuarCreacion(texto) {
   const borrador = borradorCreacion
-  if (!borrador) return
+  if (!borrador) return ''
   const valor = texto.trim()
   const normal = normalizarCreacion(valor)
   if (/^(cancelar|cancela|olvidalo|no crear)\b/i.test(valor)) {
     borradorCreacion = null
-    agregarRespuestaLocal('Creación cancelada. No se registró ninguna solicitud.')
-    return
+    return agregarRespuestaLocal('Creación cancelada. No se registró ninguna solicitud.')
   }
   if (borrador.paso === -1) {
     if (/mantenimiento|aire|puerta|electricidad|infraestructura|bano|luz|fuga/.test(normal)) {
@@ -1719,57 +1766,51 @@ async function continuarCreacion(texto) {
     } else if (/soporte|utic|computadora|internet|wifi|red|impresora|laptop|proyector/.test(normal)) {
       borrador.categoria = 'SOPORTE'
     } else {
-      agregarRespuestaLocal('Indícame si será soporte técnico o mantenimiento.')
-      return
+      return agregarRespuestaLocal('Indícame si será soporte técnico o mantenimiento.')
     }
     borrador.paso = 0
-    agregarRespuestaLocal('Perfecto. ¿Qué título breve le ponemos al problema?')
-    return
+    return agregarRespuestaLocal('Perfecto. ¿Qué título breve le ponemos al problema?')
   }
   if (borrador.paso === 0) {
     borrador.datos.titulo = valor
     borrador.paso = 1
-    agregarRespuestaLocal('Describe brevemente qué ocurrió y qué necesitas resolver.')
-    return
+    return agregarRespuestaLocal('Describe brevemente qué ocurrió y qué necesitas resolver.')
   }
   if (borrador.paso === 1) {
     borrador.datos.descripcion = valor
     borrador.paso = 2
-    agregarRespuestaLocal('¿En qué aula, oficina o ubicación está el problema?')
-    return
+    return agregarRespuestaLocal('¿En qué aula, oficina o ubicación está el problema?')
   }
   if (borrador.paso === 2) {
     borrador.datos.ubicacion = valor
     if (borrador.categoria === 'SOPORTE') {
       borrador.paso = 3
-      agregarRespuestaLocal('¿Qué equipo está afectado: computadora, impresora, proyector u otro?')
-    } else {
-      borrador.paso = 4
-      agregarResumenCreacion(borrador)
+      return agregarRespuestaLocal('¿Qué equipo está afectado: computadora, impresora, proyector u otro?')
     }
-    return
+    borrador.paso = 4
+    return agregarResumenCreacion(borrador)
   }
   if (borrador.paso === 3) {
     borrador.datos.equipo_afectado = valor
     borrador.paso = 4
-    agregarResumenCreacion(borrador)
-    return
+    return agregarResumenCreacion(borrador)
   }
   if (borrador.paso === 4) {
     if (esConfirmacionCreacion(valor)) {
-      await registrarSolicitudConversacional(borrador)
-    } else if (/^(no|editar|cambiar|cancelar|mejor no)\b/.test(normal)) {
-      borradorCreacion = null
-      agregarRespuestaLocal('No registré la solicitud.')
-    } else {
-      agregarRespuestaLocal('Confirma con «aprobado», «dale», «de una» o «regístralo», o indica cancelar.')
+      return await registrarSolicitudConversacional(borrador)
     }
+    if (/^(no|editar|cambiar|cancelar|mejor no)\b/.test(normal)) {
+      borradorCreacion = null
+      return agregarRespuestaLocal('No registré la solicitud.')
+    }
+    return agregarRespuestaLocal('Confirma con «aprobado», «dale», «de una» o «regístralo», o indica cancelar.')
   }
+  return ''
 }
 
 function agregarResumenCreacion(borrador) {
   const d = borrador.datos
-  agregarRespuestaLocal(
+  return agregarRespuestaLocal(
     `Revisa antes de registrar:\n\nTipo: ${borrador.categoria === 'SOPORTE' ? 'Soporte técnico' : 'Mantenimiento'}\nTítulo: ${d.titulo}\nDescripción: ${d.descripcion}\nUbicación: ${d.ubicacion}${d.equipo_afectado ? `\nEquipo: ${d.equipo_afectado}` : ''}\n\n¿Confirmas que la registre? Puedes responder aprobado, dale, de una o regístralo.`
   )
 }
@@ -1789,16 +1830,15 @@ async function registrarSolicitudConversacional(borrador) {
     )
     const cuerpo = await respuesta.json().catch(() => ({}))
     if (!respuesta.ok) {
-      agregarRespuestaLocal(`No se pudo registrar: ${cuerpo.detalle || cuerpo.ubicacion || cuerpo.equipo_afectado || 'revisa los datos.'}`)
       borradorCreacion = null
-      return
+      return agregarRespuestaLocal(`No se pudo registrar: ${cuerpo.detalle || cuerpo.ubicacion || cuerpo.equipo_afectado || 'revisa los datos.'}`)
     }
     const registro = cuerpo.ticket || cuerpo.requerimiento || cuerpo
     borradorCreacion = null
-    agregarRespuestaLocal(`Solicitud registrada${registro.codigo ? ` con el código ${registro.codigo}` : ''}.`)
+    return agregarRespuestaLocal(`Solicitud registrada${registro.codigo ? ` con el código ${registro.codigo}` : ''}.`)
   } catch {
     borradorCreacion = null
-    agregarRespuestaLocal('No pude conectar con el servidor. Revisa Mis solicitudes antes de volver a intentarlo.')
+    return agregarRespuestaLocal('No pude conectar con el servidor. Revisa Mis solicitudes antes de volver a intentarlo.')
   } finally {
     cargando.value = false
   }
@@ -1813,6 +1853,7 @@ let controlConsulta = null
 async function consultarServidor(texto, { voz = false, alFrase = null } = {}) {
   // MODIFICACION1: bloquear envíos duplicados antes del primer await.
   if (cargando.value) return ''
+  const historialPrevio = mensajes.value.slice(-8).map(m => ({ rol: m.rol, texto: m.texto }))
   cargando.value = true
   recibiendo.value = false
   estadoConsulta.value = 'Consulta enviada · Esperando respuesta'
@@ -1822,6 +1863,7 @@ async function consultarServidor(texto, { voz = false, alFrase = null } = {}) {
   cargando.value = true
   errorConexion.value = false
   let respuesta
+  let yaAgregado = false
   // MODIFICACION2: metadatos opcionales, sin modificar la petición ni el contrato actual.
   let resultados = []
   let mensajeBot = null // se muestra en el chat mientras se va escribiendo
@@ -1841,6 +1883,7 @@ async function consultarServidor(texto, { voz = false, alFrase = null } = {}) {
         mensaje: texto,
         modo: voz ? 'voz' : 'texto',
         pantalla: resumenPantallaActual(texto),
+        historial: historialPrevio,
         stream: true,
       }),
       signal: control.signal,
@@ -1858,8 +1901,8 @@ async function consultarServidor(texto, { voz = false, alFrase = null } = {}) {
       respuesta = data.respuesta || 'No obtuve respuesta del servidor.'
       // --- Acciones del servidor (Víctor Lazo) ---
       if (data.accion?.tipo === 'CREAR_SOLICITUD') {
-        iniciarCreacion(data.accion.categoria)
-        respuesta = mensajes.value[mensajes.value.length - 1]?.texto || data.respuesta
+        respuesta = iniciarCreacion(data.accion.categoria) || data.respuesta
+        yaAgregado = true
       } else if (data.accion?.tipo === 'NAVEGACION' && typeof data.accion.ruta === 'string') {
         router.push(data.accion.ruta).catch(() => {})
       }
@@ -1935,7 +1978,7 @@ async function consultarServidor(texto, { voz = false, alFrase = null } = {}) {
   if (mensajeBot) {
     mensajeBot.texto = respuesta || mensajeBot.texto
     mensajeBot.resultados = resultados
-  } else if (respuesta) mensajes.value.push({ rol: 'bot', texto: respuesta, resultados, hora: horaActual() })
+  } else if (respuesta && !yaAgregado) mensajes.value.push({ rol: 'bot', texto: respuesta, resultados, hora: horaActual() })
   if (!abierto.value) hayMensajeNuevo.value = true
   await scrollAbajo()
   return respuesta

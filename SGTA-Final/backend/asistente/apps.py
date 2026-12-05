@@ -6,3 +6,7 @@ class AsistenteConfig(AppConfig):
     default_auto_field = "django.db.models.BigAutoField"
     name = "asistente"
     verbose_name = "Asistente IA"
+
+    def ready(self):
+        from .servicios import precalentar_en_segundo_plano
+        precalentar_en_segundo_plano()

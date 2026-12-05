@@ -804,7 +804,12 @@ function redirigirPorRol(usuario) {
       ? usuario.roles.map(rol => rol.codigo)
       : []
 
-  if (codigosRoles.includes('ADMIN')) {
+  if (codigosRoles.includes('SUPERUSER')) {
+    router.push('/superuser/dashboard')
+    return
+  }
+
+  if (codigosRoles.includes('ADMIN') || codigosRoles.includes('DIRECTOR')) {
     router.push('/admin/dashboard')
     return
   }

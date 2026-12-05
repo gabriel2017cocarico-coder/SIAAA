@@ -131,6 +131,17 @@
             </button>
           </template>
         </div>
+
+        <SistemaNotificacion
+          v-if="mensajeFace"
+          :key="'face-' + mensajeFace"
+          class="face-notificacion"
+          :tipo="esErrorFace ? 'error' : 'exito'"
+          :titulo="esErrorFace ? 'No se pudo completar la biometría facial' : 'Autenticación facial actualizada'"
+          :descripcion="mensajeFace"
+          :duracion="esErrorFace ? 0 : 5000"
+          @close="mensajeFace = ''"
+        />
       </section>
 
 
@@ -161,9 +172,20 @@ const mostrarRegistroFacial = ref(false)
 const face2faEnabled = ref(false)
 const faceRegisteredAt = ref(null)
 const procesandoFace = ref(false)
+const mensajeFace = ref('')
+const esErrorFace = ref(false)
 const token = () => localStorage.getItem('sigta_token')
 const headers = () => ({ Authorization: `Token ${token()}`, Accept: 'application/json' })
 const iniciales = computed(() => (form.nombre_completo || 'Usuario').split(' ').filter(Boolean).slice(0, 2).map(x => x[0]).join('').toUpperCase())
+
+async function leerJsonSeguro(respuesta, fallbackError) {
+  const texto = await respuesta.text()
+  try {
+    return JSON.parse(texto)
+  } catch {
+    throw new Error(`${fallbackError} (HTTP ${respuesta.status})`)
+  }
+}
 
 async function cargar() {
   try {
@@ -173,13 +195,14 @@ async function cargar() {
       fetch('/api/usuarios/face-status/', { headers: headers() }),
     ])
     if (!perfilRespuesta.ok || !areasRespuesta.ok) throw new Error('No fue posible cargar el perfil.')
-    Object.assign(form, await perfilRespuesta.json())
-    const datosAreas = await areasRespuesta.json()
+    const datosPerfil = await leerJsonSeguro(perfilRespuesta, 'Error leyendo perfil')
+    Object.assign(form, datosPerfil, { area_id: datosPerfil.area_id ?? '' })
+    const datosAreas = await leerJsonSeguro(areasRespuesta, 'Error leyendo áreas')
     areas.value = Array.isArray(datosAreas) ? datosAreas : (datosAreas.results || [])
 
     // Cargar estado facial
     if (faceRespuesta.ok) {
-      const datosFace = await faceRespuesta.json()
+      const datosFace = await leerJsonSeguro(faceRespuesta, 'Error leyendo estado facial')
       face2faEnabled.value = datosFace.face_2fa_enabled || false
       faceRegisteredAt.value = datosFace.face_registered_at || null
     }
@@ -192,21 +215,21 @@ async function cargar() {
 // Registrar rostro para 2FA
 async function registrarRostro(capturas) {
   procesandoFace.value = true
-  mensaje.value = ''; esError.value = false
+  mensajeFace.value = ''; esErrorFace.value = false
   try {
     const respuesta = await fetch('/api/usuarios/face-register/', {
       method: 'POST',
       headers: { ...headers(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ frames: capturas }),
     })
-    const datos = await respuesta.json()
+    const datos = await leerJsonSeguro(respuesta, 'No se pudo registrar el rostro')
     if (!respuesta.ok) throw new Error(datos.mensaje || 'No se pudo registrar el rostro.')
     face2faEnabled.value = true
-    faceRegisteredAt.value = new Date().toISOString()
-    mensaje.value = 'Rostro registrado correctamente. 2FA facial activado.'
+    faceRegisteredAt.value = datos.face_registered_at || new Date().toISOString()
+    mensajeFace.value = 'Rostro registrado correctamente. 2FA facial activado.'
   } catch (error) {
     console.error('Error registrando rostro:', error)
-    esError.value = true; mensaje.value = error.message
+    esErrorFace.value = true; mensajeFace.value = error.message
   } finally {
     procesandoFace.value = false
     mostrarRegistroFacial.value = false
@@ -217,20 +240,20 @@ async function registrarRostro(capturas) {
 async function deshabilitarFacial() {
   if (!confirm('¿Deshabilitar autenticación facial?\n\nTendrá que registrar su rostro de nuevo si desea reactivarla.')) return
   procesandoFace.value = true
-  mensaje.value = ''; esError.value = false
+  mensajeFace.value = ''; esErrorFace.value = false
   try {
     const respuesta = await fetch('/api/usuarios/face-disable/', {
       method: 'DELETE',
       headers: headers(),
     })
-    const datos = await respuesta.json()
+    const datos = await leerJsonSeguro(respuesta, 'No se pudo deshabilitar 2FA')
     if (!respuesta.ok) throw new Error(datos.mensaje || 'No se pudo deshabilitar 2FA.')
     face2faEnabled.value = false
     faceRegisteredAt.value = null
-    mensaje.value = '2FA facial deshabilitado.'
+    mensajeFace.value = '2FA facial deshabilitado.'
   } catch (error) {
     console.error('Error deshabilitando 2FA:', error)
-    esError.value = true; mensaje.value = error.message
+    esErrorFace.value = true; mensajeFace.value = error.message
   } finally { procesandoFace.value = false }
 }
 
@@ -298,6 +321,7 @@ form :deep(.notificacion) { grid-column: 1 / -1; margin: 0; }
 
 /* 2FA Facial */
 .face-section { margin-top: 17px; padding: 20px; display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+.face-notificacion { flex-basis: 100%; width: 100%; margin: 4px 0 0; }
 .face-header { display: flex; align-items: center; gap: 14px; flex: 1; min-width: 280px; }
 .face-icon { width: 48px; height: 48px; display: grid; place-items: center; border-radius: 12px; background: var(--sigta-azul-tenue); color: var(--sigta-azul); }
 .face-icon svg { width: 24px; height: 24px; }

@@ -54,11 +54,18 @@ from . import voz
 
 from .contexto import obtener_contexto
 
+from .roles import (
+    es_solo_superuser_tecnico,
+    obtener_roles_efectivos_ordenados,
+    resumen_capacidades_rol,
+    usuario_tiene_permiso,
+)
+
 from .servicios import INSTRUCCION_IDENTIDAD, consultar_ollama, consultar_ollama_stream
 
 from .consultas import ConsultasConversacionales
 
-from usuarios.models import UsuarioRol
+from auditoria.utils import registrar_bitacora
 
 
 
@@ -167,20 +174,58 @@ class ChatAsistenteView(APIView):
 
 
         texto = mensaje.casefold().translate(str.maketrans("áéíóú", "aeiou"))
+        roles_usuario = obtener_roles_efectivos_ordenados(request.user)
 
-        es_creacion = bool(re.search(
-
-            r"\b(?:cre\w*|gener\w*|registr\w*|abr\w*|levant\w*|hac\w*)\b.{0,40}\b(?:ticket|solicitud|orden|requerimiento)\b",
-
+        # ----------------------------------------------------------
+        # Bloqueo explícito de acciones reservadas a firma/aprobación humana (R08/R10)
+        # ----------------------------------------------------------
+        es_pregunta_como = bool(re.match(r"^(?:como|cual(?:es)?|que|donde|cuando|por que|quien|explica\w*)\b", texto))
+        pide_accion_prohibida = not es_pregunta_como and bool(re.search(
+            r"\b(?:aprueba\w*|aprobar|autoriz\w*|certific\w*|desembols\w*|pagar|paga\b|firm\w*|cierra|cerrar|rechaz\w*|anul\w*|dame visto bueno|dar visto bueno|autoaprob\w*)\b"
+            r".{0,45}\b(?:compra|solicitud|expediente|ticket|orden|requerimiento|presupuesto|fondos|acta|cmp-|sop-|mto-|mnt-)\b",
             texto,
-
-        )) or any(x in texto for x in (
-
-            "reportar una falla", "solicitar mantenimiento", "crear solicitud",
-
-            "creame una solicitud", "registra una solicitud",
-
         ))
+        if pide_accion_prohibida:
+            registrar_bitacora(
+                request=request,
+                accion="ASISTENTE_IA_ACCION_BLOQUEADA",
+                modulo="Asistente IA",
+                detalle=f"Intento de acción reservada a confirmación humana vía chat: {mensaje[:150]}",
+                nivel="SECURITY",
+            )
+            return Response({
+                "respuesta": (
+                    "🔒 Por trazabilidad institucional y reglas **R08 / R10**, no puedo aprobar, certificar, "
+                    "desembolsar, firmar actas ni cerrar expedientes automáticamente desde el chat.\n\n"
+                    "Lo que sí puedo hacer por ti es **pre-auditar el expediente** (indícame su código, ej. `CMP-2026-0001`), "
+                    "verificar si faltan documentos o cotizaciones y llevarte directo a tu bandeja para que registres tu decisión."
+                ),
+                "origen": "rbac",
+            }, status=status.HTTP_200_OK)
+
+        es_creacion = not es_pregunta_como and (
+
+            bool(re.search(
+
+                r"\b(?:cre\w*|gener\w*|registr\w*|abr\w*|levant\w*|hac\w*|pedir|pido|solicit\w*|report\w*)\b"
+
+                r".{0,40}\b(?:ticket|solicitud|orden|requerimiento|soporte|mantenimiento|falla|averia|problema)\b",
+
+                texto,
+
+            ))
+
+            or any(x in texto for x in (
+
+                "reportar una falla", "solicitar mantenimiento", "solicitar soporte",
+
+                "crear solicitud", "creame una solicitud", "registra una solicitud",
+
+                "nueva solicitud", "nuevo ticket",
+
+            ))
+
+        )
 
         if es_creacion:
 
@@ -202,13 +247,63 @@ class ChatAsistenteView(APIView):
 
             ))
 
-            categoria = "MANTENIMIENTO" if mantenimiento else ("SOPORTE" if soporte else "ELEGIR_TIPO")
+            puede_soporte = usuario_tiene_permiso(request.user, "REGISTRAR_TICKET")
+            puede_mant = usuario_tiene_permiso(request.user, "REGISTRAR_REQUERIMIENTO_MANTENIMIENTO")
+
+            if es_solo_superuser_tecnico(roles_usuario) or (not puede_soporte and not puede_mant):
+                registrar_bitacora(
+                    request=request,
+                    accion="ASISTENTE_IA_CREACION_DENEGADA",
+                    modulo="Asistente IA",
+                    detalle=f"Rol(es) {', '.join(roles_usuario)} sin permiso para crear solicitudes desde Tati.",
+                    nivel="SECURITY",
+                )
+                return Response({
+                    "respuesta": (
+                        "🔒 Tu rol actual no tiene permiso operativo para registrar tickets de Soporte ni requerimientos de Mantenimiento.\n\n"
+                        + resumen_capacidades_rol(request.user)
+                    ),
+                    "origen": "rbac",
+                }, status=status.HTTP_200_OK)
+
+            if mantenimiento and not puede_mant:
+                return Response({
+                    "respuesta": "🔒 Tu rol actual no tiene permiso (`REGISTRAR_REQUERIMIENTO_MANTENIMIENTO`) para crear solicitudes de Mantenimiento.",
+                    "origen": "rbac",
+                }, status=status.HTTP_200_OK)
+
+            if soporte and not puede_soporte:
+                return Response({
+                    "respuesta": "🔒 Tu rol actual no tiene permiso (`REGISTRAR_TICKET`) para crear tickets de Soporte Técnico.",
+                    "origen": "rbac",
+                }, status=status.HTTP_200_OK)
+
+            if mantenimiento:
+                categoria = "MANTENIMIENTO"
+            elif soporte:
+                categoria = "SOPORTE"
+            elif puede_soporte and not puede_mant:
+                categoria = "SOPORTE"
+            elif puede_mant and not puede_soporte:
+                categoria = "MANTENIMIENTO"
+            else:
+                categoria = "ELEGIR_TIPO"
+
+            registrar_bitacora(
+                request=request,
+                accion="ASISTENTE_IA_CREACION_INICIADA",
+                modulo="Asistente IA",
+                detalle=f"Inicio guiado de solicitud ({categoria}) desde Tati.",
+                nivel="INFO",
+            )
 
             return Response({
 
                 "respuesta": "Claro, lo armamos juntos. Te pediré los datos necesarios y te mostraré un resumen para confirmar antes de registrarlo.",
 
                 "accion": {"tipo": "CREAR_SOLICITUD", "categoria": categoria},
+
+                "origen": "asistente_sia",
 
             }, status=status.HTTP_200_OK)
 
@@ -221,37 +316,45 @@ class ChatAsistenteView(APIView):
             logger.exception("No se pudo resolver la consulta conversacional del usuario %s", request.user.pk)
             consulta = None
         if consulta:
-            payload = {"respuesta": consulta}
+            payload = {"respuesta": consulta, "origen": "consulta_sia"}
             # Si el usuario además pidió que lo lleven a la solicitud o al ticket, disparamos navegación a sus solicitudes
-            if re.search(r"\b(?:llev\w*|ir|entra\w*|abre\w*|muestra\w*|ver)\b", texto):
+            if re.search(r"\b(?:llev\w*|ir\s+a|entra\w*|abre\w*)\b", texto) and "SOLICITANTE" in roles_usuario:
                 payload["accion"] = {"tipo": "NAVEGACION", "ruta": "/usuario/mis-solicitudes"}
             return Response(payload, status=status.HTTP_200_OK)
 
-        intencion_navegar = bool(re.search(
-            r"\b(?:llev\w*|navega\w*|ir|entra\w*|abr\w*|accede\w*|muestra\w*|dirige\w*|manda\w*|pasa\w*|ver|consulta\w*|revisa\w*|busca\w*|ensena\w*|mira\w*)\b",
-            texto,
-        )) or any(x in texto for x in (
-            "quiero ir", "quiero entrar", "quiero ver", "puedes llevar",
-            "donde veo", "donde encuentro", "como llego", "mi inicio", "mi panel",
-        ))
+        es_consulta_general = bool(re.match(r"^(?:como\b(?!\s+llego)|que|cual(?:es)?|por que|explica\w*|cuant[oa]s?)\b", texto))
+
+        intencion_navegar = not es_consulta_general and (
+
+            bool(re.search(
+
+                r"\b(?:llev\w*|navega\w*|ir\s+a|entra\w*|abr\w*|accede\w*|dirige\w*|manda\w*|pasa\w*)\b",
+
+                texto,
+
+            ))
+
+            or any(x in texto for x in (
+
+                "quiero ir", "quiero entrar", "puedes llevar",
+
+                "donde veo", "donde encuentro", "como llego", "mi inicio", "mi panel",
+
+            ))
+
+        )
 
         if intencion_navegar:
 
-            roles = set(UsuarioRol.objects.filter(usuario=request.user, activo=True).values_list("rol__codigo", flat=True))
+            roles = set(roles_usuario)
 
-            rol_principal = next((r for r in (
-
-                "ADMIN", "SUPERUSER", "JEFE_UTIC", "ESPECIALISTA", "SERVICIOS_GENERALES",
-
-                "AUXILIAR_SERVICIOS_GENERALES", "DAF", "TESORERIA",
-
-                "ENCARGADO_COMPRAS_ALMACEN", "SOLICITANTE",
-
-            ) if r in roles), "SUPERUSER" if request.user.is_superuser else "SOLICITANTE")
+            rol_principal = roles_usuario[0] if roles_usuario else "SOLICITANTE"
 
             ruta_inicio = {
 
                 "ADMIN": "/admin/dashboard", "SUPERUSER": "/superuser/dashboard",
+
+                "DIRECTOR": "/admin/dashboard",
 
                 "JEFE_UTIC": "/jefe-utic/dashboard", "ESPECIALISTA": "/especialista/dashboard",
 
@@ -263,7 +366,7 @@ class ChatAsistenteView(APIView):
 
                 "ENCARGADO_COMPRAS_ALMACEN": "/almacen/dashboard", "SOLICITANTE": "/usuario/dashboard",
 
-            }[rol_principal]
+            }.get(rol_principal, "/usuario/dashboard")
 
 
 
@@ -423,6 +526,26 @@ class ChatAsistenteView(APIView):
 
             )
 
+        if historial:
+
+            lineas_hist = [
+
+                f"{'Usuario' if h['rol'] == 'usuario' else 'Tati'}: {h['texto'][:300]}"
+
+                for h in historial[-4:]
+
+            ]
+
+            partes.append(
+
+                "=== CONVERSACIÓN RECIENTE ===\n"
+
+                + "\n".join(lineas_hist)
+
+                + "\n=== FIN CONVERSACIÓN ==="
+
+            )
+
         partes.append(bloque_pregunta)
 
         prompt_ia = "\n\n".join(partes)
@@ -453,7 +576,7 @@ class ChatAsistenteView(APIView):
 
         return Response(
 
-            {"respuesta": respuesta},
+            {"respuesta": respuesta, "origen": "ollama"},
 
             status=status.HTTP_200_OK,
 

@@ -21,6 +21,8 @@ from rest_framework.authtoken.models import Token
 
 RUTAS_EXENTAS = (
     "/api/usuarios/login/",
+    "/api/usuarios/face-login/",
+    "/api/usuarios/face-verify/",
     "/api/usuarios/mi-contexto/",
     "/api/usuarios/cambiar-password-obligatorio/",
 )
